@@ -97,8 +97,8 @@
 		</Popup>
 
 		<!-- Игра по сети: заглушка, раздел в разработке -->
-		<Button x:Name="BtnNetwork" Content="Игра по сети (скоро)"
-                Style="{StaticResource MenuButton}" IsEnabled="False" Opacity="0.5"/>
+		<Button x:Name="BtnNetwork" Content="Игра по сети"
+                Style="{StaticResource MenuButton}" Click="BtnNetwork_Click"/>
 
 		<Button x:Name="BtnCustomizer" Content="Кастомизация" 
 				Style="{StaticResource MenuButton}" Click="BtnCustomizer_Click"/>

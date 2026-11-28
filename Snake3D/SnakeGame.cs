@@ -21,6 +21,7 @@
 //а весь тяжёлый CAD-аппарат OCCT просыпается только один раз при загрузке
 //моделей — дальше работают лишь дешёвые матрицы.
 
+using Snake3D.Net;
 using Snake3DViewer;
 using static Snake3D.GameConfig;
 
@@ -232,6 +233,9 @@ namespace Snake3D
         }
         private readonly List<Projectile> _projectiles = new();
         public int ProjectileCount => _projectiles.Count;
+        public Point3D GetProjectilePos(int i) => _projectiles[i].Pos;   //класс Projectile приватный, снаружи его не увидеть
+                                                                         //— отдаём позиции методами
+        public Vector3D GetProjectileDir(int i) => _projectiles[i].Dir;  
 
         // Точка прицела: её ставит View из HudOverlay (мышь/центр экрана).
         // До первого вызова — точка впереди по курсу.
@@ -242,6 +246,7 @@ namespace Snake3D
         // чтобы поставить кольцо прицела впереди корабля по курсу
         public Point3D Head => _segments.Count > 0 ? _segments[0] : default;
         public Vector3D Forward => _forward;
+        public Vector3D Up => _up;          // нужна гостю для PlaceShip
 
         //Лабиринт - перезарядка
         private bool _labOpen;
@@ -369,6 +374,16 @@ namespace Snake3D
         private bool _botsShipsOn = true;   // слой 1: корабли ботов
         private bool _botsHalosOn = true;   // слой 2: ореолы ботов
         private DateTime _lastNearLog = DateTime.MinValue;   // [Near]-лога
+
+        // ── NET ── состояние клавиш гостей: время нажатия каждой оси,
+        // чтобы на отпускании отличить тап от удержания (как у игрока)
+        private class GuestKeys { public DateTime? L, R, U, D; }
+        private readonly Dictionary<int, GuestKeys> _guestKeys = new();
+        // Личный режим тапа каждого гостя: seat → вкл/выкл.
+        // Нет записи — берём дефолт хоста TapTurnEnabled
+        private readonly Dictionary<int, bool> _guestTapMode = new();
+
+        public void SetGuestTapMode(int seat, bool on) => _guestTapMode[seat] = on;
 
         //Лабиринт
         public bool LabyrinthOpen => _labOpen;
@@ -510,7 +525,10 @@ namespace Snake3D
             System.Diagnostics.Trace.WriteLine($"[Weapon] Pickup: {pickupOk}");
 
             // Перемешиваем палитру и берём первые Count — цвета разные без повторов
-            var palette = GameConfig.Bot.Colors.OrderBy(_ => _rand.Next()).ToList();
+            // Палитра ботов: фиксированное зерно — порядок одинаков у хоста и гостя,
+            // иначе цвета ботов разъедутся между машинами
+            var rng = new Random(20260101);
+            var palette = GameConfig.Bot.Colors.OrderBy(_ => rng.Next()).ToList();           
             _botColors = new double[GameConfig.Bot.Count][];
             for (int i = 0; i < GameConfig.Bot.Count; i++)
                 _botColors[i] = palette[i % palette.Count];
@@ -546,6 +564,74 @@ namespace Snake3D
                     _proxy.SetPartPlacement(id, f[0], f[1], f[2], f[3], f[4], f[5]);
                     var m = ship.MuzzleOffset[g];                    
                     _proxy.SetMuzzleOffset(id, m[0], m[1], m[2]);
+                }
+            }
+        }
+
+        // Гость: построить сцену (стены, сетка, корабль игрока), не спавня игру.
+        // Повторяет сценическую часть Reset() — вся остальная логика Reset гостю не нужна:
+        // мир гостя приезжает снапшотами хоста
+        public void BuildSceneForGuest()
+        {
+            _proxy.ClearScene();
+
+            _proxy.CreateWalls(_arenaSize);
+            _proxy.CreateGrid(_arenaSize, _cellSize);
+            _proxy.SetHighlightGrid(_arenaSize, _cellSize);
+
+            // Корабль игрока: регистрация частей из кэша моделей — как в Reset,
+            // иначе PlaceShip из тени ставит корабль в пустоту
+            if (_shipLoaded)
+            {
+                var ship = GameConfig.Ship.Cur;
+                for (int i = 0; i < ship.Paths.Length; i++)
+                {
+                    int id = GameConfig.Ship.HullId + i;
+                    _proxy.AddShipPart(id);
+                    var c = ship.Color[i];
+                    _proxy.SetPartColor(id, c[0], c[1], c[2], ship.Material[i]);
+                }
+
+                for (int i = 0; i < ship.GunPaths.Length; i++)
+                {
+                    int id = GameConfig.Weapon.GunIdBase + i;
+                    _proxy.AddShipPart(id);
+                    var c = ship.GunColor[i];
+                    _proxy.SetPartColor(id, c[0], c[1], c[2], ship.GunMaterial[i]);
+                }
+            }
+
+            RegisterBotShipsForGuest();
+
+            _proxy.Redraw();
+        }
+
+        // Гость: регистрация кораблей ботов на сцене — копия регистрационного
+        // блока SpawnBots() (без создания BotSnake и RespawnBot: их состояние
+        // у гостя живёт только в снапшотах)
+        public void RegisterBotShipsForGuest()
+        {
+            var ship = GameConfig.Ship.Variants[0];
+
+            for (int b = 0; b < GameConfig.Bot.Count; b++)
+            {
+                int baseId = GameConfig.Bot.ShipModelIdBase + b * GameConfig.Bot.ShipIdStride;
+
+                for (int i = 0; i < ship.Paths.Length; i++)
+                {
+                    int id = baseId + i;
+                    _proxy.AddShipPart(id);
+                    var c = i == 0 ? _botColors[b] : ship.Color[i];   // корпус — цвет бота
+                    _proxy.SetPartColor(id, c[0], c[1], c[2], ship.Material[i]);
+                }
+                _proxy.CenterShipAssembly(baseId, ship.Paths.Length);
+
+                for (int g = 0; g < ship.GunPaths.Length; g++)
+                {
+                    int id = baseId + ship.Paths.Length + g;
+                    _proxy.AddShipPart(id);
+                    var c = ship.GunColor[g];
+                    _proxy.SetPartColor(id, c[0], c[1], c[2], ship.GunMaterial[g]);
                 }
             }
         }
@@ -868,6 +954,49 @@ namespace Snake3D
             _yawRate = 0.0;
             _pitchRate = 0.0;
             _smoothActive = false;
+        }
+
+        private static bool IsTap(DateTime? press, DateTime now)
+    => press.HasValue && (now - press.Value) < HoldThreshold;
+
+        // ── NET ── гость нажал клавишу: включаем плавную скорость поворота
+        public void GuestTurnDown(int seat, byte code)
+        {
+            if (seat < 1 || seat > _bots.Count) return;
+            var bot = _bots[seat - 1];
+            if (bot == null || !bot.IsAlive) return;
+            if (!_guestKeys.TryGetValue(seat, out var k)) _guestKeys[seat] = k = new GuestKeys();
+
+            DateTime now = DateTime.UtcNow;
+            switch (code)
+            {
+                case InputCode.Left: k.L ??= now; bot.NetYawRate = -TurnSpeedRadPerSecond; break;
+                case InputCode.Right: k.R ??= now; bot.NetYawRate = +TurnSpeedRadPerSecond; break;
+                case InputCode.Up: k.U ??= now; bot.NetPitchRate = +TurnSpeedRadPerSecond; break;
+                case InputCode.Down: k.D ??= now; bot.NetPitchRate = -TurnSpeedRadPerSecond; break;
+            }
+        }
+
+        // ── NET ── гость отпустил клавишу: гасим скорость, короткий тап — 90°
+        public void GuestTurnUp(int seat, byte code)
+        {
+            if (seat < 1 || seat > _bots.Count) return;
+            var bot = _bots[seat - 1];
+            if (bot == null) return;
+            if (!_guestKeys.TryGetValue(seat, out var k)) return;
+
+            DateTime now = DateTime.UtcNow;
+            bool tapOn = _guestTapMode.TryGetValue(seat, out bool t) ? t : TapTurnEnabled;
+            switch (code)
+            {
+                case InputCode.Left: if (tapOn && IsTap(k.L, now)) bot.NetTurn = 1; k.L = null; break;
+                case InputCode.Right: if (tapOn && IsTap(k.R, now)) bot.NetTurn = 2; k.R = null; break;
+                case InputCode.Up: if (tapOn && IsTap(k.U, now)) bot.NetTurn = 3; k.U = null; break;
+                case InputCode.Down: if (tapOn && IsTap(k.D, now)) bot.NetTurn = 4; k.D = null; break;
+            }
+
+            if (k.L == null && k.R == null) bot.NetYawRate = 0;
+            if (k.U == null && k.D == null) bot.NetPitchRate = 0;
         }
 
         // ═══════════════════════════════════════════════════════════════════

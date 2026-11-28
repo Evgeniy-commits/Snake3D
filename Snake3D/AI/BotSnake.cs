@@ -1,6 +1,7 @@
 ﻿using Snake3DViewer;
 using System;
 using System.Collections.Generic;
+using static Snake3D.GameConfig;
 
 namespace Snake3D
 {
@@ -29,6 +30,17 @@ namespace Snake3D
 
         public List<Point3D> Segments { get; } = new();
         public Vector3D Forward = new(0, 1, 0);
+
+        // Сетевой ввод гостя: 0=нет, 1=лево, 2=право, 3=вверх, 4=вниз.
+        // Съедается в начале Tick — до следующего поворота мозг действует как обычно
+        public int NetTurn;
+        public bool NetFireWanted;   // тап выстрела от гостя, гасится в разделе огня
+        public bool NetControlled;
+
+        // Плавный поворот от гостя: скорость вращения в радианах в секунду.
+        // Пишется из SnakeGame.GuestTurnDown/Up, съедается в Tick (NetControlled-ветка)
+        public double NetYawRate;     // рыскание: вращение вокруг вертикали
+        public double NetPitchRate;   // тангаж: вращение вокруг правой оси корабля
 
         // Интерполяция — копия схемы игрока: Prev → Next за время тика.
         // Alpha считается один раз в SnakeGame.Render и передаётся сюда.
@@ -62,6 +74,8 @@ namespace Snake3D
         public double Step => _step;
         public double SegmentRadius => _segmentRadius;
         public double FoodRadius => _foodRadius;
+
+
 
         public BotSnake(int id, string name, SnakeSceneProxy proxy,
                         double segmentRadius, double foodRadius,
@@ -187,8 +201,56 @@ namespace Snake3D
             Prev.Clear();
             foreach (var s in Segments) Prev.Add(s);
 
-            // 1. Мозг решает, куда лететь
-            Forward = _brain.Decide(this, game).Normalized();
+            // 1. Куда летим: у гостевого бота рулит только сетевой ввод.
+            // Мозг перезаписывает Forward каждый тик — поэтому полностью в стороне
+            if (NetControlled)
+            {
+                if (NetTurn != 0)
+                {
+                    Vector3D upRef = Math.Abs(Forward.Z) > 0.999 ? new Vector3D(0, 1, 0) : new Vector3D(0, 0, 1);
+                    switch (NetTurn)
+                    {
+                        case 1: Forward = Vector3D.CrossProduct(upRef, Forward).Normalized(); break;
+                        case 2: Forward = Vector3D.CrossProduct(Forward, upRef).Normalized(); break;
+                        case 3: Forward = upRef; break;
+                        case 4: Forward = upRef * -1.0; break;
+                    }
+                    NetTurn = 0;
+                }
+
+                // Плавный поворот: скорости в рад/сек, умножаем на длительность тика
+                double dt = game.LogicInterval;
+                if (NetYawRate != 0 || NetPitchRate != 0)
+                {
+                    Vector3D upRef = Math.Abs(Forward.Z) > 0.999 ? new Vector3D(0, 1, 0) : new Vector3D(0, 0, 1);
+                    if (NetYawRate != 0)
+                        Forward = RotateAround(Forward, upRef, NetYawRate * dt);
+                    if (NetPitchRate != 0)
+                    {
+                        Vector3D right = Vector3D.CrossProduct(Forward, upRef).Normalized();
+                        if (right.Length > 1e-9)
+                            Forward = RotateAround(Forward, right, NetPitchRate * dt);
+                    }
+                    Forward = Forward.Normalized();
+                }
+            }
+            else
+            {
+                Forward = _brain.Decide(this, game).Normalized();
+
+                if (NetTurn != 0)
+                {
+                    Vector3D upRef = Math.Abs(Forward.Z) > 0.999 ? new Vector3D(0, 1, 0) : new Vector3D(0, 0, 1);
+                    switch (NetTurn)
+                    {
+                        case 1: Forward = Vector3D.CrossProduct(upRef, Forward).Normalized(); break;
+                        case 2: Forward = Vector3D.CrossProduct(Forward, upRef).Normalized(); break;
+                        case 3: Forward = upRef; break;
+                        case 4: Forward = upRef * -1.0; break;
+                    }
+                    NetTurn = 0;
+                }
+            }
 
             // Зона отчуждения вокруг корабля игрока: бот, подлетевший вплотную,
             // своим хвостом перекрывает кабину. Мягкий руль прочь: вес растёт
@@ -199,7 +261,8 @@ namespace Snake3D
                 myHead.Y - game.PlayerSegments[0].Y,
                 myHead.Z - game.PlayerSegments[0].Z);
             double dAway = away.Length;
-            if (dAway > 1e-6 && dAway < GameConfig.Bot.AvoidRadius)
+
+            if (!NetControlled && dAway > 1e-6 && dAway < GameConfig.Bot.AvoidRadius)
             {
                 away = away * (1.0 / dAway);
                 double w = 1.0 - dAway / GameConfig.Bot.AvoidRadius;   // 0..1
@@ -383,18 +446,25 @@ namespace Snake3D
 
             // 6. Стрельба
             FireCooldown -= game.LogicInterval;
-            if (Ammo > 0 && FireCooldown <= 0 && _brain.WantsFire(this, game, out Vector3D aim, out bool atPlayer))
+            if (Ammo > 0 && FireCooldown <= 0)
             {
-                game.SpawnBotProjectile(this, aim);
-                Ammo--;
-                FireCooldown = GameConfig.Bot.FireCooldown;
+                bool netFire = NetFireWanted; NetFireWanted = false;
+                Vector3D aim = Forward;            //Forward: безопасный дефолт — выстрел по курсу
+                bool atPlayer = false;
 
-                // Стреляли в игрока — View зажжёт дугу сектора атаки
-                if (atPlayer)
-                    game.FiredAtPlayer?.Invoke(this.Segments[0]);
+                if (netFire || (!NetControlled && _brain.WantsFire(this, game, out aim, out atPlayer)))
+                {
+                    game.SpawnBotProjectile(this, aim);
+                    Ammo--;
+                    FireCooldown = GameConfig.Bot.FireCooldown;
 
-                System.Diagnostics.Trace.WriteLine(
-                   $"[Fire?] бот {Id} ammo={Ammo} cd={FireCooldown:F2}");
+                    // Стреляли в игрока — View зажжёт дугу сектора атаки
+                    if (atPlayer)
+                        game.FiredAtPlayer?.Invoke(Segments[0]);   // ← this.Segments — то же, но чище
+
+                    System.Diagnostics.Trace.WriteLine(
+                       $"[Fire?] бот {Id} ammo={Ammo} cd={FireCooldown:F2}");
+                }
             }
 
             // Снимок ПОСЛЕ тика
@@ -432,5 +502,14 @@ namespace Snake3D
             }
         }
 
+        // Поворот вектора вокруг оси на угол (формула Родригеса)
+        private static Vector3D RotateAround(Vector3D v, Vector3D axis, double angle)
+        {
+            Vector3D a = axis.Normalized();
+            double c = Math.Cos(angle), s = Math.Sin(angle);
+            var cross = Vector3D.CrossProduct(a, v);
+            double dot = Vector3D.DotProduct(a, v);
+            return (v * c + cross * s + a * (dot * (1.0 - c))).Normalized();
+        }
     }
 }

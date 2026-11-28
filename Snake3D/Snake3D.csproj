@@ -200,4 +200,7 @@
 	<ItemGroup>
 	  <Content Include="image\hangari.jpg" />
 	</ItemGroup>
+	<ItemGroup>
+	  <PackageReference Include="LiteNetLib" Version="2.1.5" />
+	</ItemGroup>
 </Project>

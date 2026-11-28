@@ -1,14 +1,13 @@
 ﻿//Назначение: собрать всё вместе: создать вьюпорт и игру, гонять кадровый цикл,
 //раздавать ввод (клавиатура — WPF, мышь — WinForms), обновлять HUD.
 
-using Snake3D;
-using System;
+using LiteNetLib.Utils;         // NetDataReader в обработчике снапшотов
+using Snake3D.Net;              // NetSession, NetRole, NetSnapshot
 using System.Windows;
-using System.Windows.Controls;
-using System.Windows.Forms;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Threading;
+using static Snake3D.GameConfig;
 using KeyEventArgs = System.Windows.Input.KeyEventArgs;
 using MessageBox = System.Windows.MessageBox;
 using MouseButtonEventArgs = System.Windows.Input.MouseButtonEventArgs;
@@ -72,8 +71,19 @@ namespace Snake3D
         private bool _botsShipsOn = true;   // слой 1: корабли ботов
         private bool _botsHalosOn = true;   // слой 2: ореолы ботов
 
-        public SnakeView()
+        // ── NET ── сетевое состояние окна
+        private SnakeGameShadow? _shadow;      // только у гостя
+        private double _netAcc;                // аккумулятор рассылки снапшотов (хост)
+        private int _snapTick;
+
+        private bool _netL, _netR, _netU, _netD;
+        private bool _netTapTurn;
+
+        private bool _netGuest;
+
+        public SnakeView(bool netGuest = false)
         {
+            _netGuest = netGuest;
             _instances++;
             System.Diagnostics.Trace.WriteLine($"[SnakeView] создан экземпляр #{_instances} " +
                 $"поток={Environment.CurrentManagedThreadId}\n" +
@@ -126,6 +136,22 @@ namespace Snake3D
                 try { _viewport.Proxy?.SetBackgroundColor(2, 2, 5); }   // тёмный космос СРАЗУ
                 catch { }
 
+                // ── NET ── гость: без меню, сразу сцена-тень и подписка на снапшоты
+                if (_netGuest)
+                {
+                    GameConfig.Ship.Selected = NetSession.HostShipIndex;
+                    BuildScene(new GameOptions { WallsOn = true, Speed = 1.0, ArenaSize = 120.0, GridStep = 2.5 },
+                               netGuest: true);                
+                    return;
+                }
+
+                // ── NET ── хост из лобби: сразу сцена, без основного меню
+                if (NetSession.Role == NetRole.Host)
+                {
+                    SetupNetHostScene();
+                    return;
+                }
+
                 // Меню — НЕ в Loaded: окно ещё не показано, ShowDialog падает
                 // с InvalidOperationException (EnsureHandle после закрытия окна).
                 // Откладываем до момента, когда окно реально на экране:
@@ -154,7 +180,7 @@ namespace Snake3D
         {
             try
             {
-                if (!IsLoaded || _viewport?.Proxy == null) return;   // окно/вьюпорт не дожили до меню    
+                if (!IsLoaded || _viewport?.Proxy == null) return;
 
                 Audio.Service.StartMenuMusic();
 
@@ -162,155 +188,74 @@ namespace Snake3D
                 bool? res = menu.ShowDialog();
                 Audio.Service.StopMenuMusic();
 
-                if (menu.ExitRequested) { Close(); return; }   // «Выход» — из игры
+                if (menu.ExitRequested) { Close(); return; }
 
-                // Esc/крестик в первом меню: строим сцену с настройками по умолчанию
-                // и попадаем в лобби — режим можно сменить позже через Esc
-                var opt = menu.Options;                
+                BuildScene(menu.Options);   // ← весь вырезанный код переехал сюда
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(ex.ToString(), "Ошибка в меню");
+            }
+        }
 
-                // страховка: крестик/Esc отдают опции без CollectOptions —
-                // если GameOptions не предзаполнен из хранилища, тут могут быть нули
-                double arena = double.IsFinite(opt.ArenaSize) && opt.ArenaSize >= 60 ? opt.ArenaSize : 120.0;
-                double grid = double.IsFinite(opt.GridStep) && opt.GridStep >= 1.0 ? opt.GridStep : 2.5;
+        // Постройка сцены по опциям: общий путь для меню и сетевого хоста
+        private void BuildScene(GameOptions opt, bool netGuest = false)
+        {            
+            // страховка: крестик/Esc отдают опции без CollectOptions —
+            // если GameOptions не предзаполнен из хранилища, тут могут быть нули
+            double arena = double.IsFinite(opt.ArenaSize) && opt.ArenaSize >= 60 ? opt.ArenaSize : 120.0;
+            double grid = double.IsFinite(opt.GridStep) && opt.GridStep >= 1.0 ? opt.GridStep : 2.5;
 
-                SetFullscreen(opt.Fullscreen);
+            SetFullscreen(opt.Fullscreen);
 
-                // 1. Сетка + единственная подгонка камеры (небо — внутри, после FitScene)
-                _viewport!.InitializeGameScene(arena, grid);
+            _netGuest = netGuest;          // признак гостя — из параметра
+            if (!netGuest)
+            {
+                // Обычная (несетевая) игра: гасим сетевые флаги —
+                // клавиатура работает локально. Гостю MySeat не трогаем:
+                // он нужен для тени и камеры
+                NetSession.Role = NetRole.None;
+                NetSession.MySeat = -1;
+                _netL = _netR = _netU = _netD = false;
+            }
 
-                // 2. Логика игры: модели STEP грузятся один раз в конструкторе
-                _game = new SnakeGame(_viewport.Proxy!, arena, grid,
-                                      GameConfig.SegmentRadius, GameConfig.FoodRadius);
+            // 1. Сетка + единственная подгонка камеры (небо — внутри, после FitScene)
+            _viewport!.InitializeGameScene(arena, grid); 
 
-                _game.CrystalEaten += () => Audio.Service.PlaySfx("crystal1");
-                _game.MineHit += () => Audio.Service.PlaySfx("explosion");
-                _game.SuperSpawned += () => Audio.Service.PlaySfx("superCrystal");
+            // 2. Логика игры: модели STEP грузятся один раз в конструкторе
+            _game = new SnakeGame(_viewport.Proxy!, arena, grid,
+                                  GameConfig.SegmentRadius, GameConfig.FoodRadius);
 
-                // Звук щита: четыре события из SnakeGame
-                _game.ShieldSpawned += () => Audio.Service.PlaySfx("shieldSpawn");
-                _game.ShieldTaken += () => Audio.Service.PlaySfx("shieldUp");
-                _game.ShieldExpired += () => Audio.Service.PlaySfx("shieldDown");
-                _game.ShieldWoreOff += () => Audio.Service.PlaySfx("shieldOff");
+            // ── NET ── гость: модели загружены, Reset НЕ зовём — мир симулирует хост
+            if (netGuest)
+            {
+                _viewport.Proxy!.SetBackgroundColor(2, 2, 5);
+                _viewport.Proxy!.SetViewMode(0);
 
-                _game.BoostSpawned += () => Audio.Service.PlaySfx("shieldSpawn");
-                _game.BoostTaken += () => Audio.Service.PlaySfx("shieldUp");
-                _game.BoostExpired += () => Audio.Service.PlaySfx("shieldDown");
-                _game.BoostWoreOff += () => Audio.Service.PlaySfx("shieldOff");
+                _game.BuildSceneForGuest();          
+                _game.ApplyOptions(opt);
 
-                // Оружие: пикап на тех же сэмплах «появился/взял/пропал»,
-                // мину сбили — взрыв, как при столкновении
-                _game.WeaponSpawned += () => Audio.Service.PlaySfx("shieldSpawn");
-                _game.WeaponTaken += () => Audio.Service.PlaySfx("shieldUp");
-                _game.WeaponExpired += () => Audio.Service.PlaySfx("shieldDown");
-                _game.ShotFired += () => Audio.Service.PlaySfx("shot");
-                _game.MineDestroyed += () => Audio.Service.PlaySfx("explosion");
-
-                _game.PortalSpawned += () => Audio.Service.PlaySfx("superCrystal");
-                _game.PortalEntered += () => Audio.Service.PlaySfx("victory");
-
-                // Здоровье: полоска в HUD + вспышки + звуки.
-                // Frame() гоняется в CompositionTarget.Rendering, то есть в UI-потоке,
-                // поэтому Dispatcher.Invoke здесь формально лишний — но стоит по образцу
-                // остальных подписок: если тик когда-нибудь уедет в фоновый поток, не сломается.
-
-                _game.HealthChanged += (hp) =>
-                    Dispatcher.Invoke(() => _hud?.UpdateHealth(hp, GameConfig.Health.MaxHits));
-                _game.PlayerHit += () =>
-                    Dispatcher.Invoke(() =>
-                    {
-                        _hud?.ShowRedFlash();
-                        Audio.Service.PlaySfx("explosion");
-                    });
-                _game.HitBlocked += () =>
-                    Dispatcher.Invoke(() =>
-                    {
-                        _hud?.ShowBlueFlash();
-                        Audio.Service.PlaySfx("shieldUp");
-                    });
-
-                // 3. События логики приходят из кадрового цикла — в UI-поток через Dispatcher
-                _game.ScoreChanged += (s, score) =>
-                    Dispatcher.Invoke(() =>
-                    {
-                        ScoreText.Text = score.ToString();
-                        ProgressText.Text = _game!.Mode == GameMode.Mission
-                            ? $"Кристаллы: {_game.MissionLeft}/{_game.MissionTotal}"
-                            : $"Кристаллы: {_game.Crystals.Count}";
-                    });
-
-                _game.GameOver += (s, ev) =>
-                    Dispatcher.Invoke(() =>
-                    {
-                        _finished = true;                 // чтобы Space сделал рестарт, а не Start()
-                        _won = false;                     // смерть не победа
-                        SaveRun();                        // рекорд пишется при любом исходе
-                        Audio.Service.StopFlight();
-                        Audio.Service.StopMusic();          // Stop, не Pause — чтобы следующий старт дал новую музыку
-                        Audio.Service.PlaySfx("gameover");
-                        StatusText.Text = "Игра окончена! SPACE — рестарт · Esc — меню";
-                    });
-
-                _game.Victory += (s, ev) => Dispatcher.Invoke(() =>
+                _shadow = new SnakeGameShadow(_viewport.Proxy!, NetSession.MySeat, new SnakeGameShadow.Tuning
                 {
-                    _finished = true;
-                    _won = true;
-                    SaveRun();
-                    Audio.Service.StopFlight();
-                    Audio.Service.StopMusic();
-                    Audio.Service.PlaySfx("victory");
-                    var t = TimeSpan.FromSeconds(_game!.PlayTime);
-                    StatusText.Text = $"Миссия выполнена! Очки: {_game.Score}  Время: {t.Minutes:00}:{t.Seconds:00}  SPACE — заново · Esc — меню";
-
-                    _viewport.Proxy!.SetBackgroundColor(5, 5, 10);
+                    SegmentRadius = GameConfig.SegmentRadius,
+                    CrystalRadius = GameConfig.FoodRadius,
+                    SuperRadius = GameConfig.SuperCrystalRadius,
+                    ShellRadius = 2.0,
+                    PickupSize = 1.0,
+                    ProjectileSize = GameConfig.Weapon.ProjectileSize
                 });
 
-                _game.FiredAtPlayer += OnFiredAtPlayer;
-
-                // 4. Опции ДО Reset: сцена строится сразу с учётом выбора.
-                // Источник опций — opt из меню, отдельного _game.Options нет.
-                _game.ApplyOptions(opt);
-                GameConfig.Difficulty.Current = opt.Difficulty;
-
-                if (opt.Mode == GameMode.Mission)
+                if (NetSession.Client != null)
                 {
-                    // Миссия: StartMission перезапишет арену, еду и мины из конфига
-                    // уровня, сам вызовет Reset. autoStart: false — ждём Space, как в охоте
-                    _game.StartMission(opt.MissionResumeLevel, opt.MissionResumeScore,
-                                       autoStart: false, playerName: opt.MissionName);
-                }
-                else
-                {
-                    _game.Reset();
+                    NetSession.Client.SnapshotReceived += OnSnapshotReceived;
+                    NetSession.Client.RoomClosed += OnRoomClosed;
                 }
 
-                _hud?.UpdateHealth(GameConfig.Health.MaxHits, GameConfig.Health.MaxHits);
-
-                // Прицел: строим геометрию заранее, чтобы первый выстрел
-                // не платил за сборку кольца. Включение — только при зарядах.
-                _viewport.Proxy!.SetCrosshair(false, 0, 0, 0, GameConfig.Weapon.ProjectileRadius * 2.5);
-
-                // 5. Камера на стартовую позицию корабля. Игра НЕ стартует:
-                // стоит до Space, игрок может открыть Esc-меню и поменять опции.
-                _viewport.Proxy!.SetBackgroundColor(2, 2, 5);
-                _viewport.Proxy!.SetViewMode(opt.CockpitView ? 1 : 0);
-                _viewport.Proxy!.FollowHead(0, snap: true);
-                StatusText.Text = "Space - старт";
-
-                // 6. Мышь — на WinForms-события контрола (airspace: WPF-события
-                //    над нативным HWND не срабатывают). Клавиатура — на WPF.
-                _viewport.MouseDown += Viewport_WinMouseDown!;
-                _viewport.MouseMove += Viewport_WinMouseMove!;
-                _viewport.MouseUp += Viewport_WinMouseUp!;
-                _viewport.MouseWheel += Viewport_WinMouseWheel!;
-
+                // Клавиатура та же, что у хоста: обработчик сам шлёт пакеты гостю
                 PreviewKeyDown += SnakeView_PreviewKeyDown;
                 PreviewKeyUp += SnakeView_PreviewKeyUp;
 
-                // 7. Единый кадровый цикл
-                //_lastFrameTime = DateTime.UtcNow;
-                CompositionTarget.Rendering += OnFrame;
-
-                // 8. HUD-оверлей
+                // HUD как у хоста
                 _hud = new HudOverlay();
                 _hud.Owner = this;
                 _hud.Show();
@@ -318,10 +263,363 @@ namespace Snake3D
                 LocationChanged += (s, e) => UpdateHudPlacement();
                 SizeChanged += (s, e) => UpdateHudPlacement();
                 Closed += (s, ev) => { _hud?.Close(); _hud = null; };
+
+                StatusText.Text = "Сеть: ждём снапшоты хоста…";
+                CompositionTarget.Rendering += OnFrame;
+                return;
+            }
+
+            _game.CrystalEaten += () => Audio.Service.PlaySfx("crystal1");
+            _game.MineHit += () => Audio.Service.PlaySfx("explosion");
+            _game.SuperSpawned += () => Audio.Service.PlaySfx("superCrystal");
+
+            // Звук щита: четыре события из SnakeGame
+            _game.ShieldSpawned += () => Audio.Service.PlaySfx("shieldSpawn");
+            _game.ShieldTaken += () => Audio.Service.PlaySfx("shieldUp");
+            _game.ShieldExpired += () => Audio.Service.PlaySfx("shieldDown");
+            _game.ShieldWoreOff += () => Audio.Service.PlaySfx("shieldOff");
+
+            _game.BoostSpawned += () => Audio.Service.PlaySfx("shieldSpawn");
+            _game.BoostTaken += () => Audio.Service.PlaySfx("shieldUp");
+            _game.BoostExpired += () => Audio.Service.PlaySfx("shieldDown");
+            _game.BoostWoreOff += () => Audio.Service.PlaySfx("shieldOff");
+
+            // Оружие: пикап на тех же сэмплах «появился/взял/пропал»,
+            // мину сбили — взрыв, как при столкновении
+            _game.WeaponSpawned += () => Audio.Service.PlaySfx("shieldSpawn");
+            _game.WeaponTaken += () => Audio.Service.PlaySfx("shieldUp");
+            _game.WeaponExpired += () => Audio.Service.PlaySfx("shieldDown");
+            _game.ShotFired += () => Audio.Service.PlaySfx("shot");
+            _game.MineDestroyed += () => Audio.Service.PlaySfx("explosion");
+
+            _game.PortalSpawned += () => Audio.Service.PlaySfx("superCrystal");
+            _game.PortalEntered += () => Audio.Service.PlaySfx("victory");
+
+            // Здоровье: полоска в HUD + вспышки + звуки.
+            // Frame() гоняется в CompositionTarget.Rendering, то есть в UI-потоке,
+            // поэтому Dispatcher.Invoke здесь формально лишний — но стоит по образцу
+            // остальных подписок: если тик когда-нибудь уедет в фоновый поток, не сломается.
+
+            _game.HealthChanged += (hp) =>
+                Dispatcher.Invoke(() => _hud?.UpdateHealth(hp, GameConfig.Health.MaxHits));
+            _game.PlayerHit += () =>
+                Dispatcher.Invoke(() =>
+                {
+                    _hud?.ShowRedFlash();
+                    Audio.Service.PlaySfx("explosion");
+                });
+            _game.HitBlocked += () =>
+                Dispatcher.Invoke(() =>
+                {
+                    _hud?.ShowBlueFlash();
+                    Audio.Service.PlaySfx("shieldUp");
+                });
+
+            // 3. События логики приходят из кадрового цикла — в UI-поток через Dispatcher
+            _game.ScoreChanged += (s, score) =>
+                Dispatcher.Invoke(() =>
+                {
+                    ScoreText.Text = score.ToString();
+                    ProgressText.Text = _game!.Mode == GameMode.Mission
+                        ? $"Кристаллы: {_game.MissionLeft}/{_game.MissionTotal}"
+                        : $"Кристаллы: {_game.Crystals.Count}";
+                });
+
+            _game.GameOver += (s, ev) =>
+                Dispatcher.Invoke(() =>
+                {
+                    _finished = true;                 // чтобы Space сделал рестарт, а не Start()
+                    _won = false;                     // смерть не победа
+                    SaveRun();                        // рекорд пишется при любом исходе
+                    Audio.Service.StopFlight();
+                    Audio.Service.StopMusic();          // Stop, не Pause — чтобы следующий старт дал новую музыку
+                    Audio.Service.PlaySfx("gameover");
+                    StatusText.Text = "Игра окончена! SPACE — рестарт · Esc — меню";
+                });
+
+            _game.Victory += (s, ev) => Dispatcher.Invoke(() =>
+            {
+                _finished = true;
+                _won = true;
+                SaveRun();
+                Audio.Service.StopFlight();
+                Audio.Service.StopMusic();
+                Audio.Service.PlaySfx("victory");
+                var t = TimeSpan.FromSeconds(_game!.PlayTime);
+                StatusText.Text = $"Миссия выполнена! Очки: {_game.Score}  Время: {t.Minutes:00}:{t.Seconds:00}  SPACE — заново · Esc — меню";
+
+                _viewport.Proxy!.SetBackgroundColor(5, 5, 10);
+            });
+
+            _game.FiredAtPlayer += OnFiredAtPlayer;
+
+            // 4. Опции ДО Reset: сцена строится сразу с учётом выбора.
+            // Источник опций — opt из меню, отдельного _game.Options нет.
+            _game.ApplyOptions(opt);
+            GameConfig.Difficulty.Current = opt.Difficulty;
+
+            if (opt.Mode == GameMode.Mission)
+            {
+                // Миссия: StartMission перезапишет арену, еду и мины из конфига
+                // уровня, сам вызовет Reset. autoStart: false — ждём Space, как в охоте
+                _game.StartMission(opt.MissionResumeLevel, opt.MissionResumeScore,
+                                   autoStart: false, playerName: opt.MissionName);
+            }
+            else
+            {
+                _game.Reset();
+            }
+
+            _hud?.UpdateHealth(GameConfig.Health.MaxHits, GameConfig.Health.MaxHits);
+
+            // Прицел: строим геометрию заранее, чтобы первый выстрел
+            // не платил за сборку кольца. Включение — только при зарядах.
+            _viewport.Proxy!.SetCrosshair(false, 0, 0, 0, GameConfig.Weapon.ProjectileRadius * 2.5);
+
+            // 5. Камера на стартовую позицию корабля. Игра НЕ стартует:
+            // стоит до Space, игрок может открыть Esc-меню и поменять опции.
+            _viewport.Proxy!.SetBackgroundColor(2, 2, 5);
+            _viewport.Proxy!.SetViewMode(opt.CockpitView ? 1 : 0);
+            _viewport.Proxy!.FollowHead(0, snap: true);
+            StatusText.Text = "Space - старт";
+
+            // 6. Мышь — на WinForms-события контрола (airspace: WPF-события
+            //    над нативным HWND не срабатывают). Клавиатура — на WPF.
+            _viewport.MouseDown += Viewport_WinMouseDown!;
+            _viewport.MouseMove += Viewport_WinMouseMove!;
+            _viewport.MouseUp += Viewport_WinMouseUp!;
+            _viewport.MouseWheel += Viewport_WinMouseWheel!;
+
+            PreviewKeyDown += SnakeView_PreviewKeyDown;
+            PreviewKeyUp += SnakeView_PreviewKeyUp;
+
+            // ── NET ── хост: ввод гостей и закрытие комнаты
+            if (NetSession.Role == NetRole.Host && NetSession.Client != null)
+            {
+                NetSession.Client.InputReceived += OnNetInput;
+                NetSession.Client.RoomClosed += OnRoomClosed;
+            }
+
+            // 7. Единый кадровый цикл
+            //_lastFrameTime = DateTime.UtcNow;
+            CompositionTarget.Rendering += OnFrame;
+
+            // 8. HUD-оверлей
+            _hud = new HudOverlay();
+            _hud.Owner = this;
+            _hud.Show();
+            UpdateHudPlacement();
+            LocationChanged += (s, e) => UpdateHudPlacement();
+            SizeChanged += (s, e) => UpdateHudPlacement();
+            Closed += (s, ev) => { _hud?.Close(); _hud = null; };
+        }
+
+        //private void ShowMenu()
+        //{
+        //    try
+        //    {
+        //        if (!IsLoaded || _viewport?.Proxy == null) return;   // окно/вьюпорт не дожили до меню    
+
+        //        Audio.Service.StartMenuMusic();
+
+        //        var menu = new MenuWindow { Owner = this };
+        //        bool? res = menu.ShowDialog();
+        //        Audio.Service.StopMenuMusic();
+
+        //        if (menu.ExitRequested) { Close(); return; }   // «Выход» — из игры
+
+        //        // Esc/крестик в первом меню: строим сцену с настройками по умолчанию
+        //        // и попадаем в лобби — режим можно сменить позже через Esc
+        //        var opt = menu.Options;                
+
+        //        // страховка: крестик/Esc отдают опции без CollectOptions —
+        //        // если GameOptions не предзаполнен из хранилища, тут могут быть нули
+        //        double arena = double.IsFinite(opt.ArenaSize) && opt.ArenaSize >= 60 ? opt.ArenaSize : 120.0;
+        //        double grid = double.IsFinite(opt.GridStep) && opt.GridStep >= 1.0 ? opt.GridStep : 2.5;
+
+        //        SetFullscreen(opt.Fullscreen);
+
+        //        // 1. Сетка + единственная подгонка камеры (небо — внутри, после FitScene)
+        //        _viewport!.InitializeGameScene(arena, grid);
+
+        //        // 2. Логика игры: модели STEP грузятся один раз в конструкторе
+        //        _game = new SnakeGame(_viewport.Proxy!, arena, grid,
+        //                              GameConfig.SegmentRadius, GameConfig.FoodRadius);
+
+        //        _game.CrystalEaten += () => Audio.Service.PlaySfx("crystal1");
+        //        _game.MineHit += () => Audio.Service.PlaySfx("explosion");
+        //        _game.SuperSpawned += () => Audio.Service.PlaySfx("superCrystal");
+
+        //        // Звук щита: четыре события из SnakeGame
+        //        _game.ShieldSpawned += () => Audio.Service.PlaySfx("shieldSpawn");
+        //        _game.ShieldTaken += () => Audio.Service.PlaySfx("shieldUp");
+        //        _game.ShieldExpired += () => Audio.Service.PlaySfx("shieldDown");
+        //        _game.ShieldWoreOff += () => Audio.Service.PlaySfx("shieldOff");
+
+        //        _game.BoostSpawned += () => Audio.Service.PlaySfx("shieldSpawn");
+        //        _game.BoostTaken += () => Audio.Service.PlaySfx("shieldUp");
+        //        _game.BoostExpired += () => Audio.Service.PlaySfx("shieldDown");
+        //        _game.BoostWoreOff += () => Audio.Service.PlaySfx("shieldOff");
+
+        //        // Оружие: пикап на тех же сэмплах «появился/взял/пропал»,
+        //        // мину сбили — взрыв, как при столкновении
+        //        _game.WeaponSpawned += () => Audio.Service.PlaySfx("shieldSpawn");
+        //        _game.WeaponTaken += () => Audio.Service.PlaySfx("shieldUp");
+        //        _game.WeaponExpired += () => Audio.Service.PlaySfx("shieldDown");
+        //        _game.ShotFired += () => Audio.Service.PlaySfx("shot");
+        //        _game.MineDestroyed += () => Audio.Service.PlaySfx("explosion");
+
+        //        _game.PortalSpawned += () => Audio.Service.PlaySfx("superCrystal");
+        //        _game.PortalEntered += () => Audio.Service.PlaySfx("victory");
+
+        //        // Здоровье: полоска в HUD + вспышки + звуки.
+        //        // Frame() гоняется в CompositionTarget.Rendering, то есть в UI-потоке,
+        //        // поэтому Dispatcher.Invoke здесь формально лишний — но стоит по образцу
+        //        // остальных подписок: если тик когда-нибудь уедет в фоновый поток, не сломается.
+
+        //        _game.HealthChanged += (hp) =>
+        //            Dispatcher.Invoke(() => _hud?.UpdateHealth(hp, GameConfig.Health.MaxHits));
+        //        _game.PlayerHit += () =>
+        //            Dispatcher.Invoke(() =>
+        //            {
+        //                _hud?.ShowRedFlash();
+        //                Audio.Service.PlaySfx("explosion");
+        //            });
+        //        _game.HitBlocked += () =>
+        //            Dispatcher.Invoke(() =>
+        //            {
+        //                _hud?.ShowBlueFlash();
+        //                Audio.Service.PlaySfx("shieldUp");
+        //            });
+
+        //        // 3. События логики приходят из кадрового цикла — в UI-поток через Dispatcher
+        //        _game.ScoreChanged += (s, score) =>
+        //            Dispatcher.Invoke(() =>
+        //            {
+        //                ScoreText.Text = score.ToString();
+        //                ProgressText.Text = _game!.Mode == GameMode.Mission
+        //                    ? $"Кристаллы: {_game.MissionLeft}/{_game.MissionTotal}"
+        //                    : $"Кристаллы: {_game.Crystals.Count}";
+        //            });
+
+        //        _game.GameOver += (s, ev) =>
+        //            Dispatcher.Invoke(() =>
+        //            {
+        //                _finished = true;                 // чтобы Space сделал рестарт, а не Start()
+        //                _won = false;                     // смерть не победа
+        //                SaveRun();                        // рекорд пишется при любом исходе
+        //                Audio.Service.StopFlight();
+        //                Audio.Service.StopMusic();          // Stop, не Pause — чтобы следующий старт дал новую музыку
+        //                Audio.Service.PlaySfx("gameover");
+        //                StatusText.Text = "Игра окончена! SPACE — рестарт · Esc — меню";
+        //            });
+
+        //        _game.Victory += (s, ev) => Dispatcher.Invoke(() =>
+        //        {
+        //            _finished = true;
+        //            _won = true;
+        //            SaveRun();
+        //            Audio.Service.StopFlight();
+        //            Audio.Service.StopMusic();
+        //            Audio.Service.PlaySfx("victory");
+        //            var t = TimeSpan.FromSeconds(_game!.PlayTime);
+        //            StatusText.Text = $"Миссия выполнена! Очки: {_game.Score}  Время: {t.Minutes:00}:{t.Seconds:00}  SPACE — заново · Esc — меню";
+
+        //            _viewport.Proxy!.SetBackgroundColor(5, 5, 10);
+        //        });
+
+        //        _game.FiredAtPlayer += OnFiredAtPlayer;
+
+        //        // 4. Опции ДО Reset: сцена строится сразу с учётом выбора.
+        //        // Источник опций — opt из меню, отдельного _game.Options нет.
+        //        _game.ApplyOptions(opt);
+        //        GameConfig.Difficulty.Current = opt.Difficulty;
+
+        //        if (opt.Mode == GameMode.Mission)
+        //        {
+        //            // Миссия: StartMission перезапишет арену, еду и мины из конфига
+        //            // уровня, сам вызовет Reset. autoStart: false — ждём Space, как в охоте
+        //            _game.StartMission(opt.MissionResumeLevel, opt.MissionResumeScore,
+        //                               autoStart: false, playerName: opt.MissionName);
+        //        }
+        //        else
+        //        {
+        //            _game.Reset();
+        //        }
+
+        //        _hud?.UpdateHealth(GameConfig.Health.MaxHits, GameConfig.Health.MaxHits);
+
+        //        // Прицел: строим геометрию заранее, чтобы первый выстрел
+        //        // не платил за сборку кольца. Включение — только при зарядах.
+        //        _viewport.Proxy!.SetCrosshair(false, 0, 0, 0, GameConfig.Weapon.ProjectileRadius * 2.5);
+
+        //        // 5. Камера на стартовую позицию корабля. Игра НЕ стартует:
+        //        // стоит до Space, игрок может открыть Esc-меню и поменять опции.
+        //        _viewport.Proxy!.SetBackgroundColor(2, 2, 5);
+        //        _viewport.Proxy!.SetViewMode(opt.CockpitView ? 1 : 0);
+        //        _viewport.Proxy!.FollowHead(0, snap: true);
+        //        StatusText.Text = "Space - старт";
+
+        //        // 6. Мышь — на WinForms-события контрола (airspace: WPF-события
+        //        //    над нативным HWND не срабатывают). Клавиатура — на WPF.
+        //        _viewport.MouseDown += Viewport_WinMouseDown!;
+        //        _viewport.MouseMove += Viewport_WinMouseMove!;
+        //        _viewport.MouseUp += Viewport_WinMouseUp!;
+        //        _viewport.MouseWheel += Viewport_WinMouseWheel!;
+
+        //        PreviewKeyDown += SnakeView_PreviewKeyDown;
+        //        PreviewKeyUp += SnakeView_PreviewKeyUp;
+
+        //        // ── NET ── хост: ввод гостей и закрытие комнаты
+        //        if (NetSession.Role == NetRole.Host && NetSession.Client != null)
+        //        {
+        //            NetSession.Client.InputReceived += OnNetInput;
+        //            NetSession.Client.RoomClosed += OnRoomClosed;
+        //        }
+
+        //        // 7. Единый кадровый цикл
+        //        //_lastFrameTime = DateTime.UtcNow;
+        //        CompositionTarget.Rendering += OnFrame;
+
+        //        // 8. HUD-оверлей
+        //        _hud = new HudOverlay();
+        //        _hud.Owner = this;
+        //        _hud.Show();
+        //        UpdateHudPlacement();
+        //        LocationChanged += (s, e) => UpdateHudPlacement();
+        //        SizeChanged += (s, e) => UpdateHudPlacement();
+        //        Closed += (s, ev) => { _hud?.Close(); _hud = null; };
+        //    }
+        //    catch (Exception ex)
+        //    {
+        //        MessageBox.Show(ex.ToString(), "Ошибка в меню");
+        //    }
+        //}
+
+        private void SetupNetHostScene()
+        {
+            try
+            {
+                var opt = new GameOptions
+                {
+                    Mode = GameMode.FreeHunt,
+                    ArenaSize = 120.0,
+                    GridStep = 2.5,
+                    Speed = 1.0,              // множитель скорости; сверь со смыслом поля в ApplyOptions
+                    CrystalCount = 20,
+                    MinesCount = 10,
+                    BotCount = 3,
+                    WallsOn = true,
+                    Difficulty = GameDifficulty.Normal,
+                    CockpitView = false,
+                    TapControl = false,
+                    Fullscreen = false
+                };
+                BuildScene(opt);
             }
             catch (Exception ex)
             {
-                MessageBox.Show(ex.ToString(), "Ошибка в меню");
+                MessageBox.Show(ex.ToString(), "Ошибка сетевого хоста");
             }
         }
 
@@ -343,6 +641,41 @@ namespace Snake3D
         
         private void SnakeView_PreviewKeyDown(object sender, KeyEventArgs e)
         {
+            System.Diagnostics.Trace.WriteLine(
+                $"[Key] {e.Key}, role={NetSession.Role}, netGuest={_netGuest}");
+            // ── NET ── гость: клавиши уходят пакетами на хост
+            if (NetSession.Role == NetRole.Guest || _netGuest)
+            {
+                switch (e.Key)
+                {
+                    case Key.A: case Key.Left: if (!_netL) { _netL = true; NetSession.Client?.SendInput(InputCode.Left); } break;
+                    case Key.D: case Key.Right: if (!_netR) { _netR = true; NetSession.Client?.SendInput(InputCode.Right); } break;
+                    case Key.W: case Key.Up: if (!_netU) { _netU = true; NetSession.Client?.SendInput(InputCode.Up); } break;
+                    case Key.S: case Key.Down: if (!_netD) { _netD = true; NetSession.Client?.SendInput(InputCode.Down); } break;
+                    case Key.T: NetSession.Client?.SendInput(InputCode.ToggleWalls); break;
+                    case Key.LeftCtrl:
+                    case Key.RightCtrl:
+                        if (!e.IsRepeat) NetSession.Client?.SendInput(InputCode.Fire);
+                        break;
+                    case Key.E:
+                        if (!e.IsRepeat) _viewport?.Proxy?.ToggleViewMode();
+                        break;
+                    case Key.R:
+                        if (!e.IsRepeat)
+                        {
+                            _netTapTurn = !_netTapTurn;
+                            NetSession.Client?.SendInput(
+                                _netTapTurn ? InputCode.TapModeOn : InputCode.TapModeOff);
+                            StatusText.Text = _netTapTurn
+                                ? "Поворот: тап 90° + плавный (R — переключить)"
+                                : "Поворот: только плавный (R — переключить)";
+                        }
+                        break;
+                }
+                e.Handled = true;
+                return;
+            }
+
             if (_game == null) return;
 
             switch (e.Key)
@@ -578,14 +911,28 @@ namespace Snake3D
 
         private void SnakeView_PreviewKeyUp(object sender, KeyEventArgs e)
         {
-            if (_game == null) return;
+            // ── обычная игра: гасим удержания игрока — иначе скорость поворота
+            //    включённая в StartTurn, никогда не остановится
+            if (NetSession.Role != NetRole.Guest && !_netGuest)
+            {
+                if (_game == null) return;
+                switch (e.Key)
+                {
+                    case Key.A: case Key.Left: _game.ReleaseTurn(1); break;
+                    case Key.D: case Key.Right: _game.ReleaseTurn(2); break;
+                    case Key.W: case Key.Up: _game.ReleaseTurn(3); break;
+                    case Key.S: case Key.Down: _game.ReleaseTurn(4); break;
+                }
+                return;
+            }
 
+            // ── NET ── гость: отпуска клавиш уходят пакетами на хост
             switch (e.Key)
             {
-                case Key.A: case Key.Left: _game.ReleaseTurn(1); break;
-                case Key.D: case Key.Right: _game.ReleaseTurn(2); break;
-                case Key.W: case Key.Up: _game.ReleaseTurn(3); break;
-                case Key.S: case Key.Down: _game.ReleaseTurn(4); break;
+                case Key.A: case Key.Left: if (_netL) { _netL = false; NetSession.Client?.SendInput(InputCode.ReleaseFlag | InputCode.Left); } break;
+                case Key.D: case Key.Right: if (_netR) { _netR = false; NetSession.Client?.SendInput(InputCode.ReleaseFlag | InputCode.Right); } break;
+                case Key.W: case Key.Up: if (_netU) { _netU = false; NetSession.Client?.SendInput(InputCode.ReleaseFlag | InputCode.Up); } break;
+                case Key.S: case Key.Down: if (_netD) { _netD = false; NetSession.Client?.SendInput(InputCode.ReleaseFlag | InputCode.Down); } break;
             }
         }
 
@@ -604,6 +951,14 @@ namespace Snake3D
         {
             _onFrameWatch.Restart();
 
+            // ── NET ── гость: кадр рисует тень, локальной логики нет
+            if (_netGuest || NetSession.Role == NetRole.Guest)
+            {
+                _viewport?.Proxy?.Redraw();   // раз в кадр, а не 20 раз в секунду из Apply
+                _onFrameWatch.Stop();
+                return;
+            }
+
             if (_game == null) return;
 
             _game.SuppressCamera = CameraFree;   // рендер узнаёт режим камеры до кадра
@@ -616,6 +971,21 @@ namespace Snake3D
             if (dt > 0.5) dt = 0.5;
 
             _game.Frame(dt);
+
+            // ── NET ── хост: рассылка состояния ~20 раз в секунду
+            if (NetSession.Role == NetRole.Host && NetSession.Client != null)
+            {
+                _netAcc += dt;
+                if (_netAcc >= 0.05)
+                {
+                    _netAcc = 0;
+                    _snapTick++;
+                    var w = new LiteNetLib.Utils.NetDataWriter();
+                    NetSnapshot.Write(w, _game, _snapTick);
+                    NetSession.Client.Broadcast(w);
+                    System.Diagnostics.Trace.WriteLine($"[Net→] снапшот {_snapTick}, байт={w.Length}");  //датчик
+                }
+            }
 
             // Прицельное кольцо: точка мира, куда прилетит снаряд.
             // Кольцо видно только с зарядами — пустой ствол не рисует цель.
@@ -636,7 +1006,7 @@ namespace Snake3D
             else if (_crosshairOn)
             {
                 _crosshairOn = false;
-                _viewport.Proxy.SetCrosshair(false, 0, 0, 0, 1.0);
+                _viewport?.Proxy?.SetCrosshair(false, 0, 0, 0, 1.0);
             }
 
             // HUD — как раньше, раз в ~30 мс
@@ -846,6 +1216,20 @@ namespace Snake3D
         private void SnakeView_Unloaded(object sender, RoutedEventArgs e)
         {
             CompositionTarget.Rendering -= OnFrame;
+            // ── NET ── снятие подписок
+            if (NetSession.Client != null)
+            {
+                if (_netGuest)
+                {
+                    NetSession.Client.SnapshotReceived -= OnSnapshotReceived;
+                    NetSession.Client.RoomClosed -= OnRoomClosed;
+                }
+                if (!_netGuest)
+                {
+                    NetSession.Client.InputReceived -= OnNetInput;
+                    NetSession.Client.RoomClosed -= OnRoomClosed;
+                }
+            }
             _hud?.Close();
             _hud = null;
         }
@@ -875,6 +1259,79 @@ namespace Snake3D
                 _game.Head.X + f.X * d,
                 _game.Head.Y + f.Y * d,
                 _game.Head.Z + f.Z * d);
+        }
+
+        // ── NET ── гостевая сцена: сетка/арена, тень слушает снапшоты и рисует мир хоста
+        private void SetupGuestScene()
+        {
+            double arena = 120.0;
+            double grid = 2.5;
+            _viewport!.InitializeGameScene(arena, grid);
+
+            _shadow = new SnakeGameShadow(_viewport.Proxy!, NetSession.MySeat, new SnakeGameShadow.Tuning
+            {
+                SegmentRadius = GameConfig.SegmentRadius,
+                CrystalRadius = GameConfig.FoodRadius,
+                SuperRadius = GameConfig.SuperCrystalRadius,
+                ShellRadius = 2.0,
+                PickupSize = 1.0,
+                ProjectileSize = GameConfig.Weapon.ProjectileSize
+            });
+
+            if (NetSession.Client != null)
+            {
+                NetSession.Client.SnapshotReceived += OnSnapshotReceived;
+                NetSession.Client.RoomClosed += OnRoomClosed;
+            }
+
+            StatusText.Text = "Сеть: ждём игру хоста";
+            PreviewKeyDown += SnakeView_PreviewKeyDown;
+        }
+
+        // ── NET ── снапшоты приходят из сетевого потока — Apply гоняем в UI-потоке
+        private void OnSnapshotReceived(LiteNetLib.Utils.NetDataReader reader)
+        {
+            System.Diagnostics.Trace.WriteLine($"[Net←] снапшот, байт={reader.AvailableBytes}");  //датчик
+            var shadow = _shadow;
+            if (shadow == null) return;
+            Dispatcher.BeginInvoke(new Action(() =>
+            {
+                try { shadow.Apply(reader); }
+                catch (Exception ex)
+                {
+                    System.Diagnostics.Trace.WriteLine("[Net] ошибка Apply: " + ex.Message);
+                }
+            }));
+        }
+
+        // ── NET ── хост принял ввод гостя → команда его боту
+        private void OnNetInput(int seat, byte code)
+        {
+            if (code == InputCode.TapModeOn) { _game.SetGuestTapMode(seat, true); return; }
+            if (code == InputCode.TapModeOff) { _game.SetGuestTapMode(seat, false); return; }
+
+            if (_game == null || seat <= 0) return;
+            int botIdx = seat - 1;
+            if (botIdx >= _game.Bots.Count) return;
+            var bot = _game.Bots[botIdx];
+
+            if (code == InputCode.Fire) bot.NetFireWanted = true;
+            else bot.NetTurn = code;
+        }
+
+        // ── NET ── хост закрыл комнату — гость выходит
+        private void OnRoomClosed()
+        {
+            _netGuest = false;
+            NetSession.Role = NetRole.None;
+            NetSession.MySeat = -1;
+            _netL = _netR = _netU = _netD = false;
+
+            Dispatcher.BeginInvoke(new Action(() =>
+            {
+                MessageBox.Show("Хост закрыл игру", "Сеть");
+                Close();
+            }));
         }
     }
 }

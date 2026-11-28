@@ -339,5 +339,11 @@ namespace Snake3D
                                     DiffSurvival.IsChecked == true ? "Сложность: выживание" :
                                     "Сложность: норма";
         }
+
+        private void BtnNetwork_Click(object sender, RoutedEventArgs e)
+        {
+            var lobby = new NetLobbyWindow { Owner = this };
+            lobby.ShowDialog();
+        }
     }
 }
