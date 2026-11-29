@@ -389,29 +389,9 @@ namespace Snake3D
             }
 
             // 5. Еда — только в FreeHunt: в Mission кристаллы — счёт победы,
-            // и бот, съев их, сломал бы подсчёт MissionLeft
-            if (game.Mode == GameMode.FreeHunt)
-            {
-                var crystals = game.Crystals;
-                for (int i = 0; i < crystals.Count; i++)
-                {
-                    if (game.Distance(newHead, crystals[i]) <= _segmentRadius + _foodRadius + 0.8)
-                    {
-                        game.OnBotAteCrystal(i);
-                        if (Segments.Count < GameConfig.Bot.MaxLength)   // потолок длины
-                        {
-                            Segments.Add(oldTail);
-                            _proxy.AddSegment(oldTail.X, oldTail.Y, oldTail.Z,
-                                              _segmentRadius, GlobalId(Segments.Count - 1));
-                            _proxy.SetBotColor(Id, TailColor[0], TailColor[1], TailColor[2]);
-                        }
-                        break;
-                    }
-                }
-            }
-            // Еда: в обеих режимах бот ест и растёт. Рост нужен в миссии
-            // тоже — охота за хвостом бота становится осмысленной: чем
-            // длиннее туша, тем больше сегментов можно откусить за очки
+            // FIX BUG: блок еды был продублирован — FreeHunt-ветка и безусловная
+            // копия делали одно и то же. Остался один универсальный блок:
+            // в Mission еда считается в счёт победы, рост — в обоих режимах
             {
                 var crystals = game.Crystals;
                 for (int i = 0; i < crystals.Count; i++)
@@ -423,7 +403,6 @@ namespace Snake3D
                         else
                             game.OnBotAteCrystal(i);
 
-                        // Рост — в обоих режимах, потолок длины один
                         if (Segments.Count < GameConfig.Bot.MaxLength)
                         {
                             Segments.Add(oldTail);

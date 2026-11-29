@@ -37,6 +37,8 @@ namespace Snake3D.Net
             public readonly List<Pnt> Prev = new(), Cur = new();
             public Pnt FPrev, FCur;
             public int Rendered;
+            public bool Shield, Boost;              // FIX HUD
+            public int Health = 5, Score, Ammo;     // FIX HUD
         }
         private readonly Dictionary<int, BotBody> _bots = new();
 
@@ -81,6 +83,14 @@ namespace Snake3D.Net
         private bool _clockInit;
         private long _lastRenderNow, _lastApplyArrMs;
 
+        // FIX HUD: состояние моего места для гостевого HUD. Заполняется в Apply
+        public int MyScore;
+        public int MyHealth = 5;          // 5 = GameConfig.Health.MaxHits (тут 5 константой — чтобы не тянуть GameConfig)
+        public bool MyShield, MyBoost;
+        public int MyAmmo;
+        public bool MyDead;               // свой бот уничтожен — ждём рестарт хоста
+        public double HostTimeSec => _curSnapTimeMs / 1000.0;   // игровое время хоста из метки тика
+
         public SnakeGameShadow(SnakeSceneProxy proxy, int seat, Tuning tune)
         { _p = proxy; _seat = seat; _t = tune; }
 
@@ -117,7 +127,9 @@ namespace Snake3D.Net
             var pF = ReadVec(r);
             var pU = ReadVec(r);
             var pPos = ReadPoint(r);
-            r.GetByte(); r.GetByte(); r.GetInt(); r.GetInt();  // shield/boost/health/score
+            byte hShield = r.GetByte(); byte hBoost = r.GetByte();
+            int hHealth = r.GetInt(); int hScore = r.GetInt();
+            int hAmmo = r.GetInt();   // FIX HUD: добавлено вместе с Put в NetSnapshot.Write 
 
             _pPrev.Clear(); _pPrev.AddRange(_pCur);
             _pCur.Clear(); _pCur.AddRange(pSegs);
@@ -133,10 +145,13 @@ namespace Snake3D.Net
                 bool alive = r.GetByte() == 1;
                 var segs = ReadBody(r);
                 var f = ReadVec(r);
-                r.GetByte(); r.GetByte(); r.GetInt(); r.GetInt();  // shield/boost/health/score
+                byte bShield = r.GetByte(); byte bBoost = r.GetByte();
+                int bHealth = r.GetInt(); int bScore = r.GetInt();
+                int bAmmo = r.GetInt();   // FIX HUD
 
                 if (!alive)
                 {
+                    if (id == OwnBotId) { MyDead = true; MyHealth = 0; }   // FIX HUD: свой бот умер
                     if (_bots.TryGetValue(id, out var dead))
                     {
                         int baseSlot = 10000 + id * 512;
@@ -147,9 +162,19 @@ namespace Snake3D.Net
                 }
 
                 if (!_bots.TryGetValue(id, out var b)) _bots[id] = b = new BotBody();
+                b.Shield = bShield != 0; b.Boost = bBoost != 0;
+                b.Health = bHealth; b.Score = bScore; b.Ammo = bAmmo;
                 b.Prev.Clear(); b.Prev.AddRange(b.Cur);
                 b.Cur.Clear(); b.Cur.AddRange(segs);
                 b.FPrev = b.FCur; b.FCur = f;
+            }
+
+            // FIX HUD: прокидываем данные своего места
+            if (_bots.TryGetValue(OwnBotId, out var me))
+            {
+                MyDead = false;
+                MyScore = me.Score; MyHealth = me.Health;
+                MyShield = me.Shield; MyBoost = me.Boost; MyAmmo = me.Ammo;
             }
 
             // ── еда и объекты: статичные списки, ставим сразу ──
@@ -247,22 +272,7 @@ namespace Snake3D.Net
                 _firstSnapDone = true;
             }
             _hasSnap = true;
-            _appliesN++;   // FIX v4: датчик применений в секунду — ключевой
-
-            // первый снапшот: prev = cur — без скачка
-            if (!_firstSnapDone)
-            {
-                _pPrev.AddRange(_pCur);
-                _projPosPrev.AddRange(_projPosCur);
-                _pFPrev = _pFCur; _pUPrev = _pUCur; _pPosPrev = _pPosCur;
-                foreach (var kv in _bots)
-                {
-                    kv.Value.Prev.AddRange(kv.Value.Cur);
-                    kv.Value.FPrev = kv.Value.FCur;
-                }
-                _firstSnapDone = true;
-            }
-            _hasSnap = true;
+            _appliesN++;   // FIX v4: датчик применений в секунду — ключевой            
         }
 
         // Вызывается из OnFrame КАЖДЫЙ кадр: двигает сегменты, корабли и снаряды
@@ -380,11 +390,16 @@ namespace Snake3D.Net
             _p.UpdateCrystalOrientations();
         }
 
-        // up из forward: вертикальный курс — вертикаль из Y, иначе из Z.
+        // FIX: up больше не скачет между осями. Проекция мировой оси Z
+        // на плоскость, перпендикулярную forward, меняется непрерывно при
+        // любых разворотах; резервная ось Y — только при вырождении (полёт строго вертикально)
         private static Pnt DeriveUp(Pnt f)
         {
-            if (Math.Abs(f.Z) > 0.999) return new Pnt(0, 1, 0);
-            return new Pnt(0, 0, 1);
+            double d = f.Z;                      // Z·f, мировая ось Z = (0,0,1)
+            var up = new Pnt(-f.X * d, -f.Y * d, 1.0 - f.Z * d);
+            double l = Math.Sqrt(up.X * up.X + up.Y * up.Y + up.Z * up.Z);
+            if (l < 0.05) return new Pnt(0, 1, 0);   // строго вертикальный курс
+            return new Pnt(up.X / l, up.Y / l, up.Z / l);
         }
 
         private static Pnt Lerp(Pnt a, Pnt b, double t)

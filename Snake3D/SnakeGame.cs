@@ -377,6 +377,7 @@ namespace Snake3D
         
         public event Action<BotSnake, string>? BotDied;   // любая смерть бота (звук/эффекты)
         public event Action<BotSnake>? BotDestroyed;      // сбит снарядом игрока
+        private int[] _botVariant = new int[GameConfig.Bot.Count];
 
         // Изоляция слоёв ботов для поиска пропадающих кусков корабля
         private bool _botsSegmentsOn = true;   // слой 0: сегменты ботов
@@ -545,41 +546,56 @@ namespace Snake3D
             LoadBotShips();
         }
 
-        // Корабли ботов: Shuttle_0 под своими id (60+). Модели грузятся один раз,
-        // регистрация на сцене и полёт — следующим шагом через PlaceBotShip,
-        // поэтому пока части НЕ добавляются через AddShipPart.
+        // Корабли ботов: дефолт — Variants[0]. Сетевые варианты перезагружает
+        // PrepareNetShips (хост) / ApplyNetShips (гость) до регистрации на сцене
         private void LoadBotShips()
         {
-            var ship = GameConfig.Ship.Variants[0];   // боты пока всегда Shuttle_0
-
             for (int b = 0; b < GameConfig.Bot.Count; b++)
+                LoadBotShipVariant(b, 0);
+        }
+
+        // FIX SHIP: загрузить в блок бота botIdx корабль пресета variantIdx.
+        // Модели лежат в _models по уникальным id блока (ShipModelIdBase + botIdx*10):
+        // перезагрузка слотов меняет корабль целиком, натив не трогаем
+        private void LoadBotShipVariant(int botIdx, int variantIdx)
+        {
+            _botVariant[botIdx] = Math.Clamp(variantIdx, 0, GameConfig.Ship.Variants.Length - 1);
+            var variants = GameConfig.Ship.Variants;
+            var ship = variants[Math.Clamp(variantIdx, 0, variants.Length - 1)];
+            int baseId = GameConfig.Bot.ShipModelIdBase + botIdx * GameConfig.Bot.ShipIdStride;
+
+            for (int i = 0; i < ship.Paths.Length; i++)
             {
-                int baseId = GameConfig.Bot.ShipModelIdBase + b * GameConfig.Bot.ShipIdStride;
+                bool ok = _proxy.LoadShipPart(ship.Paths[i], baseId + i, ship.Scale);
+                var f = ship.Fit[i];
+                _proxy.SetPartPlacement(baseId + i, f[0], f[1], f[2], f[3], f[4], f[5]);
+                System.Diagnostics.Trace.WriteLine($"[Bot {botIdx}] часть {i}: {ok}, вариант {variantIdx}");
+            }
+            _proxy.CenterShipAssembly(baseId, ship.Paths.Length);
 
-                for (int i = 0; i < ship.Paths.Length; i++)
-                {
-                    bool ok = _proxy.LoadShipPart(ship.Paths[i], baseId + i, ship.Scale);
-                    var f = ship.Fit[i];
-                    _proxy.SetPartPlacement(baseId + i, f[0], f[1], f[2], f[3], f[4], f[5]);
-                    System.Diagnostics.Trace.WriteLine($"[Bot {b}] часть {i}: {ok}");
-                }
-                _proxy.CenterShipAssembly(baseId, ship.Paths.Length);
-
-                for (int g = 0; g < ship.GunPaths.Length; g++)
-                {
-                    int id = baseId + ship.Paths.Length + g;
-                    _proxy.LoadShipPart(ship.GunPaths[g], id, ship.GunScale);
-                    var f = ship.GunFit[g];
-                    _proxy.SetPartPlacement(id, f[0], f[1], f[2], f[3], f[4], f[5]);
-                    var m = ship.MuzzleOffset[g];                    
-                    _proxy.SetMuzzleOffset(id, m[0], m[1], m[2]);
-                }
+            for (int g = 0; g < ship.GunPaths.Length; g++)
+            {
+                int id = baseId + ship.Paths.Length + g;
+                _proxy.LoadShipPart(ship.GunPaths[g], id, ship.GunScale);
+                var f = ship.GunFit[g];
+                _proxy.SetPartPlacement(id, f[0], f[1], f[2], f[3], f[4], f[5]);
+                var m = ship.MuzzleOffset[g];
+                _proxy.SetMuzzleOffset(id, m[0], m[1], m[2]);
             }
         }
 
-        // Гость: построить сцену (стены, сетка, корабль игрока), не спавня игру.
-        // Повторяет сценическую часть Reset() — вся остальная логика Reset гостю не нужна:
-        // мир гостя приезжает снапшотами хоста
+        // FIX SHIP: seat → вариант. seat 0 — хост (не бот), seat n → бот n-1.
+        // Места без гостя остаются на дефолте. Вызывать ДО Reset()
+        public void PrepareNetShips(IReadOnlyDictionary<int, int> seatShips)
+        {
+            for (int b = 0; b < GameConfig.Bot.Count; b++)
+            {
+                int seat = b + 1;
+                int variant = seatShips.TryGetValue(seat, out int v) ? v : 0;
+                LoadBotShipVariant(b, variant);
+            }
+        }
+
         public void BuildSceneForGuest()
         {
             _proxy.ClearScene();
@@ -589,7 +605,9 @@ namespace Snake3D
             _proxy.SetHighlightGrid(_arenaSize, _cellSize);
 
             // Корабль игрока: регистрация частей из кэша моделей — как в Reset,
-            // иначе PlaceShip из тени ставит корабль в пустоту
+            // иначе PlaceShip из тени ставит корабль в пустоту.
+            // Плеерские части показывают КОРАБЛЬ ХОСТА (Selected уже перетёрт
+            // в Loaded — так и задумано)
             if (_shipLoaded)
             {
                 var ship = GameConfig.Ship.Cur;
@@ -610,39 +628,58 @@ namespace Snake3D
                 }
             }
 
-            RegisterBotShipsForGuest();
+            // FIX SHIP: RegisterBotShipsForGuest() удалён — корабли ботов гостю
+            // регистрирует ApplyNetShips после прихода SHIPCFG. До него на арене
+            // только плеерские части: ничего не двигается, снапшотов ещё нет
 
             _proxy.Redraw();
         }
 
-        // Гость: регистрация кораблей ботов на сцене — копия регистрационного
-        // блока SpawnBots() (без создания BotSnake и RespawnBot: их состояние
-        // у гостя живёт только в снапшотах)
-        public void RegisterBotShipsForGuest()
+        // FIX SHIP: регистрация одного блока бота на сцене — из уже загруженных моделей.
+        // Вызывается после LoadBotShipVariant, когда SHIPCFG раздал варианты.
+        // Заменяет прежний RegisterBotShipsForGuest: раньше гость регистрировал
+        // все блоки сразу с дефолтным Shuttle_0, теперь — по одному, после SHIPCFG
+        public void RegisterBotShipOnScene(int b)
         {
-            var ship = GameConfig.Ship.Variants[0];
+            var ship = GameConfig.Ship.Variants[_botVariant[b]];
+            int baseId = GameConfig.Bot.ShipModelIdBase + b * GameConfig.Bot.ShipIdStride;
 
+            // FIX GHOST: снять старые части блока ПЕРЕД добавлением — иначе
+            // AddShipPart orphan'ит прежние AIS_Shape: корабль задваивается
+            for (int i = 0; i < GameConfig.Bot.ShipIdStride; i++)
+                _proxy.RemoveShipPart(baseId + i);
+
+            for (int i = 0; i < ship.Paths.Length; i++)
+            {
+                int id = baseId + i;
+                _proxy.AddShipPart(id);
+                var c = i == 0 ? _botColors[b] : ship.Color[i];   // корпус — цвет бота
+                _proxy.SetPartColor(id, c[0], c[1], c[2], ship.Material[i]);
+            }
+
+            for (int g = 0; g < ship.GunPaths.Length; g++)
+            {
+                int id = baseId + ship.Paths.Length + g;
+                _proxy.AddShipPart(id);
+                var c = ship.GunColor[g];
+                _proxy.SetPartColor(id, c[0], c[1], c[2], ship.GunMaterial[g]);
+            }
+        }
+
+        // FIX SHIP: гость получил SHIPCFG — загрузить варианты в блоки и показать ВСЕ
+        // блоки: сиды из SHIPCFG — свои корабли, остальные — дефолт (AI-боты).
+        // seat 0 — хост: его рисуют плеерские части, в bot-блоки не попадает
+        public void ApplyNetShips(IReadOnlyDictionary<int, int> seatShips)
+        {
             for (int b = 0; b < GameConfig.Bot.Count; b++)
             {
-                int baseId = GameConfig.Bot.ShipModelIdBase + b * GameConfig.Bot.ShipIdStride;
-
-                for (int i = 0; i < ship.Paths.Length; i++)
-                {
-                    int id = baseId + i;
-                    _proxy.AddShipPart(id);
-                    var c = i == 0 ? _botColors[b] : ship.Color[i];   // корпус — цвет бота
-                    _proxy.SetPartColor(id, c[0], c[1], c[2], ship.Material[i]);
-                }
-                _proxy.CenterShipAssembly(baseId, ship.Paths.Length);
-
-                for (int g = 0; g < ship.GunPaths.Length; g++)
-                {
-                    int id = baseId + ship.Paths.Length + g;
-                    _proxy.AddShipPart(id);
-                    var c = ship.GunColor[g];
-                    _proxy.SetPartColor(id, c[0], c[1], c[2], ship.GunMaterial[g]);
-                }
+                int seat = b + 1;
+                int variant = seatShips.TryGetValue(seat, out int v) ? v : 0;
+                LoadBotShipVariant(b, variant);
+                RegisterBotShipOnScene(b);
             }
+            _proxy.Redraw();
+            System.Diagnostics.Trace.WriteLine($"[Net] корабли применены: {seatShips.Count} мест из {GameConfig.Bot.Count}");
         }
 
         public void Start()
@@ -966,25 +1003,41 @@ namespace Snake3D
         }
 
         private static bool IsTap(DateTime? press, DateTime now)
-    => press.HasValue && (now - press.Value) < HoldThreshold;
+                    => press.HasValue && (now - press.Value) < HoldThreshold;
 
         // ── NET ── гость нажал клавишу: включаем плавную скорость поворота
         public void GuestTurnDown(int seat, byte code)
         {
             if (seat < 1 || seat > _bots.Count) return;
             var bot = _bots[seat - 1];
-            if (bot == null || !bot.IsAlive) return;
-            bot.NetControlled = true;
+            if (bot == null) return;
             if (!_guestKeys.TryGetValue(seat, out var k)) _guestKeys[seat] = k = new GuestKeys();
 
             DateTime now = DateTime.UtcNow;
             switch (code)
             {
-                case InputCode.Left: k.L ??= now; bot.NetYawRate = -TurnSpeedRadPerSecond; break;
-                case InputCode.Right: k.R ??= now; bot.NetYawRate = +TurnSpeedRadPerSecond; break;
-                case InputCode.Up: k.U ??= now; bot.NetPitchRate = +TurnSpeedRadPerSecond; break;
-                case InputCode.Down: k.D ??= now; bot.NetPitchRate = -TurnSpeedRadPerSecond; break;
+                case InputCode.Left: k.L ??= now; break;
+                case InputCode.Right: k.R ??= now; break;
+                case InputCode.Up: k.U ??= now; break;
+                case InputCode.Down: k.D ??= now; break;
             }
+
+            // FIX INPUT: бот мёртв — ввод копится в k, применится после респауна
+            if (!bot.IsAlive) return;
+            bot.NetControlled = true;
+
+            // FIX INPUT: знаки — зеркало ApplyHeldDirections игрока (лево = +yaw).
+            // Прежние −/+ инвертировали руление гостя. Противоположные клавиши
+            // одновременно — гасят друг друга, как у игрока
+            if (k.L != null && k.R != null) bot.NetYawRate = 0;
+            else if (k.L != null) bot.NetYawRate = +TurnSpeedRadPerSecond;
+            else if (k.R != null) bot.NetYawRate = -TurnSpeedRadPerSecond;
+            else bot.NetYawRate = 0;
+
+            if (k.U != null && k.D != null) bot.NetPitchRate = 0;
+            else if (k.U != null) bot.NetPitchRate = +TurnSpeedRadPerSecond;
+            else if (k.D != null) bot.NetPitchRate = -TurnSpeedRadPerSecond;
+            else bot.NetPitchRate = 0;
         }
 
         // ── NET ── гость отпустил клавишу: гасим скорость, короткий тап — 90°
@@ -999,14 +1052,32 @@ namespace Snake3D
             bool tapOn = _guestTapMode.TryGetValue(seat, out bool t) ? t : TapTurnEnabled;
             switch (code)
             {
-                case InputCode.Left: if (tapOn && IsTap(k.L, now)) bot.NetTurn = 1; k.L = null; break;
-                case InputCode.Right: if (tapOn && IsTap(k.R, now)) bot.NetTurn = 2; k.R = null; break;
-                case InputCode.Up: if (tapOn && IsTap(k.U, now)) bot.NetTurn = 3; k.U = null; break;
-                case InputCode.Down: if (tapOn && IsTap(k.D, now)) bot.NetTurn = 4; k.D = null; break;
+                case InputCode.Left:
+                    if (tapOn && IsTap(k.L, now) && bot.IsAlive) bot.NetTurn = 1;
+                    k.L = null; break;
+                case InputCode.Right:
+                    if (tapOn && IsTap(k.R, now) && bot.IsAlive) bot.NetTurn = 2;
+                    k.R = null; break;
+                case InputCode.Up:
+                    if (tapOn && IsTap(k.U, now) && bot.IsAlive) bot.NetTurn = 3;
+                    k.U = null; break;
+                case InputCode.Down:
+                    if (tapOn && IsTap(k.D, now) && bot.IsAlive) bot.NetTurn = 4;
+                    k.D = null; break;
             }
 
-            if (k.L == null && k.R == null) bot.NetYawRate = 0;
-            if (k.U == null && k.D == null) bot.NetPitchRate = 0;
+            // FIX INPUT: пересчёт по ОСТАВШИМСЯ клавишам — прежняя проверка
+            // «обе null → 0» замораживала скорость, оставленную другой клавишей:
+            // R отпущена, L зажата — корабль крутился в сторону R
+            if (k.L != null && k.R != null) bot.NetYawRate = 0;
+            else if (k.L != null) bot.NetYawRate = +TurnSpeedRadPerSecond;
+            else if (k.R != null) bot.NetYawRate = -TurnSpeedRadPerSecond;
+            else bot.NetYawRate = 0;
+
+            if (k.U != null && k.D != null) bot.NetPitchRate = 0;
+            else if (k.U != null) bot.NetPitchRate = +TurnSpeedRadPerSecond;
+            else if (k.D != null) bot.NetPitchRate = -TurnSpeedRadPerSecond;
+            else bot.NetPitchRate = 0;
         }
 
         // ═══════════════════════════════════════════════════════════════════
@@ -2446,8 +2517,6 @@ namespace Snake3D
         {
             _bots.Clear();
 
-            var ship = GameConfig.Ship.Variants[0];   // боты: всегда Shuttle_0
-
             for (int i = 0; i < GameConfig.Bot.Count; i++)
             {
                 var bot = new BotSnake(i, GameConfig.Bot.Names[i], _proxy,
@@ -2456,29 +2525,13 @@ namespace Snake3D
                 _bots.Add(bot);
             }
 
-            // Регистрация кораблей на сцене: ClearScene стёр их, добавляем заново.
-            // Корпус красим цветом бота, кабину и двигатель — исходными цветами модели.
+            // FIX INPUT: регистрация кораблей — через RegisterBotShipOnScene.
+            // Блоки ботов уже загружены PrepareNetShips с вариантами гостей
+            // (или дефолтом Shuttle_0 для AI-ботов), здесь их нужно только показать.
+            // Прежний дублирующий блок по Variants[0] удалял вторую пушку
+            // у двухствольных вариантов и затирал SHIPCFG после переподключения
             for (int b = 0; b < _bots.Count; b++)
-            {
-                int baseId = GameConfig.Bot.ShipModelIdBase + b * GameConfig.Bot.ShipIdStride;
-
-                for (int i = 0; i < ship.Paths.Length; i++)
-                {
-                    int id = baseId + i;
-                    _proxy.AddShipPart(id);
-                    var c = i == 0 ? _botColors[b] : ship.Color[i];   // корпус — свой цвет
-                    _proxy.SetPartColor(id, c[0], c[1], c[2], ship.Material[i]);
-                }
-                _proxy.CenterShipAssembly(baseId, ship.Paths.Length);
-
-                for (int g = 0; g < ship.GunPaths.Length; g++)
-                {
-                    int id = baseId + ship.Paths.Length + g;
-                    _proxy.AddShipPart(id);
-                    var c = ship.GunColor[g];
-                    _proxy.SetPartColor(id, c[0], c[1], c[2], ship.GunMaterial[g]);
-                }
-            }
+                RegisterBotShipOnScene(b);
 
             foreach (var bot in _bots)
                 RespawnBot(bot);
@@ -2498,6 +2551,16 @@ namespace Snake3D
             Vector3D dir = new Vector3D(-p.X, -p.Y, -p.Z);
             if (dir.Length < 1e-9) dir = new Vector3D(0, 1, 0);
             bot.Spawn(p, dir.Normalized());
+
+            // FIX INPUT: место занято гостем — вернуть управление после респауна.
+            // BotSnake.Spawn сбрасывает NetControlled в false «до первого ввода»,
+            // но гость жив и просто ничего не нажимал: иначе бот падает под ИИ
+            int seat = bot.Id + 1;
+            bot.NetControlled = _guestKeys.ContainsKey(seat);
+            bot.NetTurn = 0;
+            bot.NetFireWanted = false;
+            bot.NetYawRate = 0;
+            bot.NetPitchRate = 0;
         }
 
         private void UpdateBots(double dt)

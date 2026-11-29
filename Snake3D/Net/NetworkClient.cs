@@ -1,6 +1,7 @@
 ﻿using LiteNetLib;
 using LiteNetLib.Utils;
 using System;
+using System.Collections.Generic;
 using System.Windows.Threading;
 
 namespace Snake3D.Net
@@ -13,6 +14,10 @@ namespace Snake3D.Net
         public const byte ROOM_CLOSED = 3, ROOM_CREATED = 4, ROOM_NOT_FOUND = 5;
         public const byte HELLO = 16, WELCOME = 17;
         public const byte SNAPSHOT = 18, INPUT = 20;
+
+        // FIX SHIP: конфигурация кораблей по местам: хост → всем.
+        // Пакет: byte count, затем пары (byte seat, byte shipIndex)
+        public const byte SHIPCFG = 21;
     }
 
     // Коды действий в пакете INPUT
@@ -33,9 +38,6 @@ namespace Snake3D.Net
         private readonly DispatcherTimer _timer;
         private bool _disposed;
 
-        // Гонка JOIN/HELLO: HELLO может дойти до релея раньше JOIN и быть
-        // выброшен как «игрок вне комнаты». Шлём HELLO повторно, пока не
-        // придёт WELCOME — повтор обходится без изменения логики сервера
         private int _helloPending;
         private DateTime _lastHelloSent;
 
@@ -43,6 +45,9 @@ namespace Snake3D.Net
 
         // Хост: имя гостя → его место (1..N). Повторный HELLO не создаёт второе место
         private readonly Dictionary<string, int> _seatByGuest = new();
+
+        // FIX SHIP: хост: место → индекс корабля гостя (приехал в HELLO)
+        private readonly Dictionary<int, byte> _shipBySeat = new();
 
         private readonly Dispatcher _ui = Dispatcher.CurrentDispatcher;
 
@@ -58,7 +63,17 @@ namespace Snake3D.Net
         public event Action<NetDataReader>? SnapshotReceived;   // гость
         public event Action<int, byte>? InputReceived;          // хост: (seat, код)
 
+        // FIX SHIP: хост раздал корабли: место → индекс из кастомайзера
+        public event Action<Dictionary<int, int>>? ShipConfigReceived;
+
         public string Name { get; }
+
+        // FIX SHIP: сколько гостей в комнате (для сборки SHIPCFG на хосте)
+        public int GuestCount => _seatByGuest.Count;
+
+        // FIX SHIP: корабль гостя по месту; 0 — дефолт, если HELLO был без байта
+        public byte GuestShipIndex(int seat) =>
+            _shipBySeat.TryGetValue(seat, out var s) ? s : (byte)0;
 
         public NetworkClient(string playerName)
         {
@@ -66,9 +81,6 @@ namespace Snake3D.Net
 
             _transport = new LiteNetLibTransport();
 
-            // ← FIX: Connected/Disconnected приходят с сетевого потока.
-            // Их обработчики трогают UI (кнопки, текст ошибок, окна) —
-            // маршалируем в UI-поток так же, как и Received
             _transport.Connected += () => _ui.BeginInvoke(
                 new Action(() => RelayConnected?.Invoke()), DispatcherPriority.Send);
             _transport.Disconnected += r => _ui.BeginInvoke(
@@ -87,6 +99,7 @@ namespace Snake3D.Net
                     _w.Reset();
                     _w.Put(NetTags.HELLO);
                     _w.Put(Name);
+                    _w.Put((byte)NetSession.MyShipIndex);   // FIX SHIP: байт-индекс пресета, не строка
                     _transport.Send(_w.CopyData(), reliable: true);
                     System.Diagnostics.Trace.WriteLine("[Net] HELLO → ретрай");
                 }
@@ -97,6 +110,7 @@ namespace Snake3D.Net
         {
             _transport.Connect(NetSession.RelayHost, NetSession.RelayPort, NetSession.Key);
             _timer.Start();
+            // FIX SHIP: мёртвый _w.Put(ShipSpec) удалён — он ничего не слал
         }
 
         public void CreateRoom()
@@ -108,28 +122,26 @@ namespace Snake3D.Net
 
         public void JoinRoom(string code)
         {
+            // FIX SHIP: свой корабль фиксируем в момент входа в комнату,
+            // ДО того как гостевая ветка SnakeView перетрёт
+            // GameConfig.Ship.Selected кораблём хоста (WELCOME → HostShipIndex)
+            NetSession.MyShipIndex = GameConfig.Ship.Selected;
+
             _w.Reset();
             _w.Put(NetTags.JOIN);
             _w.Put(code);
             _transport.Send(_w.CopyData(), reliable: true);
 
-            _helloPending = 1;              // тикер пошлёт HELLO
+            _helloPending = 1;
             _lastHelloSent = DateTime.UtcNow;
         }
 
-        // Хост: пакет всем гостям (релей пересылает каждому в комнате)
         public void Broadcast(NetDataWriter packet) =>
             _transport.Send(packet.CopyData(), reliable: true);
 
-        // FIX: перегрузка с выбором доставки. Снапшоты шлём ненадёжно:
-        // ReliableOrdered тормозит очередь на ретрансмиссии при потере пакета
-        // (паузы 200–600 мс между снапшотами = рывки на госте).
-        // Потерянный тик не надо повторять — следующий его заменяет
         public void Broadcast(NetDataWriter packet, DeliveryMethod method) =>
             _transport.Send(packet.CopyData(), reliable: method != DeliveryMethod.Unreliable);
 
-        // Гость: ввод со своим местом. Релей не добавляет адрес отправителя —
-        // seat едет в пакете, иначе хост не поймёт, чей бот повернуть
         public void SendInput(byte code)
         {
             if (NetSession.Role != NetRole.Guest || NetSession.MySeat < 0) return;
@@ -142,8 +154,6 @@ namespace Snake3D.Net
 
         private void OnPacket(byte[] data)
         {
-            // FIX: датчик нижнего уровня — мерит паузы ДО диспетчеризации.
-            // Если он молчит, а [Net←] в SnakeView кричит — виноват внутренний путь
             long nowMs = Environment.TickCount64;
             if (_lastRawMs != 0)
             {
@@ -155,7 +165,11 @@ namespace Snake3D.Net
 
             var r = new NetDataReader(data);
             byte tag = r.GetByte();
-            System.Diagnostics.Trace.WriteLine($"[Net] гостю: tag={tag}");
+
+            // FIX SHIP: печатаем только редкие теги — SNAPSHOT идёт 15/с и
+            // INPUT сыплется на каждое нажатие, они забивали Output
+            if (tag != NetTags.SNAPSHOT && tag != NetTags.INPUT)
+                System.Diagnostics.Trace.WriteLine($"[Net] гостю: tag={tag}");
 
             switch (tag)
             {
@@ -178,21 +192,23 @@ namespace Snake3D.Net
                     int seat = r.GetInt();
                     string forWhom = r.GetString();
                     if (forWhom != Name) break;
-                    System.Diagnostics.Trace.WriteLine($"[Net] WELCOME: seat={seat}, кому={forWhom}, я={Name}");
                     _helloPending = 0;
                     NetSession.MySeat = seat;
                     if (r.AvailableBytes >= 1)
                         NetSession.HostShipIndex = r.GetByte();
-                    NetSession.Role = NetRole.Guest;   
+                    NetSession.Role = NetRole.Guest;
                     WelcomeReceived?.Invoke(seat);
                     break;
 
                 case NetTags.HELLO:
                     string guestName = r.GetString();
+
+                    // FIX SHIP: корабль гостя едет следом за именем.
+                    // Старые гости без байта — дефолт 0
+                    byte guestShip = r.AvailableBytes >= 1 ? r.GetByte() : (byte)0;
+
                     GuestJoined?.Invoke(guestName);
 
-                    // Хост подтверждает гостя сам: релейный WELCOME срабатывает один раз,
-                    // а первый HELLO мог быть выброшен гонкой JOIN/HELLO
                     if (NetSession.Role == NetRole.Host)
                     {
                         if (!_seatByGuest.TryGetValue(guestName, out int gSeat))
@@ -200,6 +216,7 @@ namespace Snake3D.Net
                             gSeat = _seatByGuest.Count + 1;
                             _seatByGuest[guestName] = gSeat;
                         }
+                        _shipBySeat[gSeat] = guestShip;   // FIX SHIP: запомнили
 
                         _w.Reset();
                         _w.Put(NetTags.WELCOME);
@@ -207,15 +224,13 @@ namespace Snake3D.Net
                         _w.Put(guestName);
                         _w.Put((byte)GameConfig.Ship.Selected);
                         _transport.Send(_w.CopyData(), reliable: true);
-                        System.Diagnostics.Trace.WriteLine($"[Net] WELCOME → {guestName}, место {gSeat}");
+                        System.Diagnostics.Trace.WriteLine($"[Net] WELCOME → {guestName}, место {gSeat}, корабль {guestShip}");
                     }
                     break;
 
                 case NetTags.SNAPSHOT:
                     if (NetSession.Role == NetRole.Guest)
                     {
-                        // FIX: если обработчик снапшота ест > 100 мс, он душит Poll()
-                        // в DispatcherTimer — и все следующие пакеты копятся в очереди
                         long sw = System.Diagnostics.Stopwatch.GetTimestamp();
                         SnapshotReceived?.Invoke(r);
                         long ms = (long)((System.Diagnostics.Stopwatch.GetTimestamp() - sw)
@@ -229,8 +244,20 @@ namespace Snake3D.Net
                     if (NetSession.Role == NetRole.Host)
                         InputReceived?.Invoke(r.GetByte(), r.GetByte());
                     break;
+
+                case NetTags.SHIPCFG:   // FIX SHIP: пары (seat, byte index)
+                    {
+                        int cnt = r.GetByte();
+                        var ships = new Dictionary<int, int>(cnt);
+                        for (int i = 0; i < cnt; i++)
+                        {
+                            byte s = r.GetByte();
+                            ships[s] = r.GetByte();
+                        }
+                        ShipConfigReceived?.Invoke(ships);
+                        break;
+                    }
             }
-     
         }
 
         public void Dispose()

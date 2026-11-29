@@ -20,6 +20,7 @@ namespace Snake3D.Net
             w.Put((byte)(g.BoostActive ? 1 : 0));
             w.Put((int)g.Health);
             w.Put((int)g.Score);
+            w.Put((int)g.Ammo);
 
             // ── боты ──
             w.Put(g.Bots.Count);
@@ -33,6 +34,7 @@ namespace Snake3D.Net
                 w.Put((byte)(b.BoostActive ? 1 : 0));
                 w.Put((int)b.Health);
                 w.Put((int)b.Score);
+                w.Put((int)b.Ammo);
             }
 
             // ── объекты арены ──

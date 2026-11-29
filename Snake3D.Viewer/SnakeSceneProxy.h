@@ -3685,6 +3685,24 @@ namespace Snake3DViewer
 			return true;
 		}
 
+		// FIX GHOST: снять часть корабля со сцены. AddShipPart при повторном
+		// вызове с тем же id кладёт в _shipParts новый хендл, а прежний объект
+		// остаётся отображённым — мёртвый дубль корабля («призрак»)
+		bool RemoveShipPart(int id)
+		{
+			if (!_shipParts->IsBound(id)) return false;
+			Handle(AIS_Shape) ais = _shipParts->Find(id);
+			if (!ais.IsNull())
+			{
+				_aisContext()->Remove(ais, Standard_False);
+				if (!_enginePart().IsNull() && ais == _enginePart())
+					_enginePart() = NULL;   // сброс мерцания двигателя, если сняли его
+			}
+			_shipParts->UnBind(id);
+			_frameDirty++;
+			return true;
+		}
+
 		// 1. Подгонка. Локальная трансформация части
 		bool SetPartPlacement(int id, double dx, double dy, double dz,
 			double yawDeg, double pitchDeg, double rollDeg)

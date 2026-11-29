@@ -31,6 +31,11 @@ namespace Snake3D.Net
         // иначе — домашняя. Правило простое, но надёжнее ручного
         // переключения: однажды забытая константа дала бы час тупой отладки.
 
+        // FIX SHIP: корабль, выбранный в кастомайзере ДО входа в сеть.
+        // GameConfig.Ship.Selected после WELCOME показывает корабль хоста
+        // (модель для плеерских частей), поэтому свой выбор храним отдельно
+        public static int MyShipIndex = 0;
+
         private static string PickRelay()
         {
             string fallback = RelayHome;
