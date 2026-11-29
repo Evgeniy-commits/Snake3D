@@ -8,6 +8,7 @@ namespace Snake3D.Net
         {
             w.Put(NetTags.SNAPSHOT);
             w.Put(tick);
+            w.Put((float)g.LogicInterval);
             w.Put((byte)((g.IsRunning ? 1 : 0) | (g.IsPaused ? 2 : 0)));
 
             // ── игрок-хост ──

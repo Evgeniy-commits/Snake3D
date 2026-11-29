@@ -292,6 +292,15 @@ namespace Snake3D
         private DateTime _lastLogicTick = DateTime.UtcNow;
         private double _logicAccumulator = 0;
 
+        // ── NET ── синхронизация снапшота с логическим тиком: гость интерполирует,
+        // доверяя метке тика, поэтому снапшот обязан описывать состояние РОВНО
+        // после этого тика — иначе содержимое плавает относительно метки ±50 мс
+        // и гость дёргается на каждом стыке
+        private int _logicTickCounter;
+        public int LogicTick => _logicTickCounter;          // монотонный, НЕ сбрасывать в Reset
+        private bool _snapshotReady;
+        public bool SnapshotReady { get => _snapshotReady; set => _snapshotReady = value; }
+
         // ── 3.8 Режим «без стен» и подсветка границы ──
         //Режим «без стен» (клавиша T)
         public bool WallsOff { get; private set; }
@@ -965,6 +974,7 @@ namespace Snake3D
             if (seat < 1 || seat > _bots.Count) return;
             var bot = _bots[seat - 1];
             if (bot == null || !bot.IsAlive) return;
+            bot.NetControlled = true;
             if (!_guestKeys.TryGetValue(seat, out var k)) _guestKeys[seat] = k = new GuestKeys();
 
             DateTime now = DateTime.UtcNow;
@@ -1463,6 +1473,13 @@ namespace Snake3D
             _nextForward = _forward;
             _nextUp = _up;
             _lastLogicTick = DateTime.UtcNow;
+
+            //FIX: тик выполнен — снапшот с меткой ЭТОГО тика будет консистентен
+            _logicTickCounter++;
+            _snapshotReady = true;
+
+            if (_logicTickCounter == 1)
+                System.Diagnostics.Trace.WriteLine($"[Logic] LogicInterval={LogicInterval * 1000:F1} мс");
         }
 
         //Это классический паттерн game loop с fixed timestep:
@@ -1596,7 +1613,8 @@ namespace Snake3D
                 _phLast = DateTime.UtcNow;
                 System.Diagnostics.Trace.WriteLine(
                     $"[Tick] мозг: {_msBrain:F2} | коллизии: {_msCollide:F2} | " +
-                   $"снаряды: {_msProj:F2} | спавн: {_msSpawn:F2} ({(int)_msSpawnCount} мин) | тиков: {_phTicks}");
+                    $"снаряды: {_msProj:F2} | спавн: {_msSpawn:F2} ({(int)_msSpawnCount} мин) | тиков: {_phTicks}" +
+                    $" | период: {(_phTicks > 0 ? 1000.0 / _phTicks : 0):F1} мс");
                 _msBrain = _msCollide = _msProj = _msSpawn = _msSpawnCount = 0;
                 _phTicks = 0;
             }

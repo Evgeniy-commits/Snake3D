@@ -133,18 +133,23 @@ namespace Snake3D
             Vector3D best = forward;
             double bestScore = double.NegativeInfinity;
 
-            // Ранний выход v3.0: прямой курс свободен от тел — летим прямо.
-            // Мины не проверяем: теперь это очковый штраф, а не смерть,
-            // Evaluate сам оценит цену пролёта, когда это понадобится
+            // Ранний выход v3.1: прямой курс свободен от тел, стен и смертельных мин — летим прямо.
+            // БЫЛО: проверялись только тела, и бот на полном ходу влетал в стену,
+            // потому что стены в early-exit вообще не участвовали
             if (obstacles.Count == 0)
             {
                 bool needTurn = false;
                 foreach (var c in nearCrystals)
                     if (DistanceSq(head, c) < bot.Step * bot.Step * 25.0) { needTurn = true; break; }
+
                 if (!needTurn && pickups.Count == 0 && shieldPickups.Count == 0 &&
                     boostPickups.Count == 0 && game.SuperCrystals.Count == 0 &&
-                    !(game.LabOpen && bot.LabInterest > 0.0))
+                    !(game.LabOpen && bot.LabInterest > 0.0) &&
+                    StraightIsSafe(forward, head, bot.Step, GameConfig.Bot.LookaheadSteps,
+                                   half, nearMines, mineR, bot))
+                {
                     return forward;
+                }
             }
 
             for (int iy = 0; iy < 5; iy++)
@@ -181,6 +186,8 @@ namespace Snake3D
         {
             Point3D pos = head;
             Point3D safe = head;
+            Point3D firstStep = head + dir * stepLen;   // FIX: первый шаг запоминаем сразу,
+                                                        // он нужен даже тупиковым кандидатам
             int free = 0;
             double minePenalty = 0.0;               // штраф за мины на пути
             double crashR2 = crashR * crashR, mineR2 = mineR * mineR;
@@ -232,7 +239,16 @@ namespace Snake3D
                 safe = pos;
             }
 
-            if (free == 0) return -1e9;         // мгновенная смерть — кандидат мёртв
+            if (free == 0)
+            {
+                // FIX: все кандидаты смертельны — выбираем тот, чей первый шаг
+                // дальше от стены: на следующем тике с этой точки разворот ещё возможен.
+                // Первый шаг за стеной уходит в самый низ (-1e9)
+                double m1 = Math.Min(Math.Min(half - Math.Abs(firstStep.X),
+                                              half - Math.Abs(firstStep.Y)),
+                                     half - Math.Abs(firstStep.Z));
+                return -1e9 + m1 * 1000.0;
+            }
 
             // ── Еда и пикапы: ближайшие от точки прибытия ──
             double food = double.MaxValue;
@@ -299,11 +315,17 @@ namespace Snake3D
             score -= centerDist * 10.0;     // мягкая тяга к центру: не липнем к стенам
 
             // ── Запас до стены в шагах ──
+            // FIX: штраф квадратичный. Линейный * 30 был слишком слаб против
+            // free * 1000 — бот дотягивал до стены в погоне за свободой.
+            // Максимум штрафа (lookahead² * 30 ≈ 3000) остаётся дешевле тысячи
+            // за шаг, поэтому живой путь всё ещё всегда бьёт «длинный, но к стене» —
+            // меняется только тайминг: отворачиваем за 2-3 шага до опасной зоны
             double margin = Math.Min(Math.Min(half - Math.Abs(pos.X), half - Math.Abs(pos.Y)),
                                      half - Math.Abs(pos.Z));
             double marginSteps = margin / stepLen;
-            if (marginSteps < GameConfig.Bot.LookaheadSteps)
-                score -= (GameConfig.Bot.LookaheadSteps - marginSteps) * 30.0;
+            double wallDanger = GameConfig.Bot.LookaheadSteps - marginSteps;   // FIX
+            if (wallDanger > 0)
+                score -= wallDanger * wallDanger * 30.0;                       // FIX
 
             if (isStraight) score += 15.0;      // прямой курс предпочтительнее — меньше дёрганья
             score += _rand.NextDouble() * 8.0;  // капля хаоса: боты не ходят строем
@@ -568,6 +590,29 @@ namespace Snake3D
             Vector3D onAxis = new Vector3D(a.X + dir.X * t, a.Y + dir.Y * t, a.Z + dir.Z * t);
             double dx = pos.X - onAxis.X, dy = pos.Y - onAxis.Y, dz = pos.Z - onAxis.Z;
             return Math.Sqrt(dx * dx + dy * dy + dz * dz);
+        }
+
+        // Проверка «прямой курс переживёт горизонт прогноза»: стены всегда,
+        // мины — только для бедных ботов, у которых подрыв = смерть
+        private bool StraightIsSafe(Vector3D dir, Point3D head, double stepLen, int lookahead,
+                                    double half, List<Point3D> mines, double mineR, BotSnake bot)
+        {
+            Point3D pos = head;
+            double mineR2 = mineR * mineR;
+            for (int k = 1; k <= lookahead; k++)
+            {
+                pos = pos + dir * stepLen;
+                if (Math.Abs(pos.X) > half || Math.Abs(pos.Y) > half || Math.Abs(pos.Z) > half)
+                    return false;
+
+                if (bot.Score <= 50 && mines.Count > 0)
+                    foreach (var m in mines)
+                    {
+                        double dx = pos.X - m.X, dy = pos.Y - m.Y, dz = pos.Z - m.Z;
+                        if (dx * dx + dy * dy + dz * dz < mineR2) return false;
+                    }
+            }
+            return true;
         }
     }
 }

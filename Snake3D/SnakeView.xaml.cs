@@ -1,6 +1,7 @@
 ﻿//Назначение: собрать всё вместе: создать вьюпорт и игру, гонять кадровый цикл,
 //раздавать ввод (клавиатура — WPF, мышь — WinForms), обновлять HUD.
 
+using LiteNetLib;
 using LiteNetLib.Utils;         // NetDataReader в обработчике снапшотов
 using Snake3D.Net;              // NetSession, NetRole, NetSnapshot
 using System.Windows;
@@ -44,7 +45,9 @@ namespace Snake3D
         private bool _campaignDone;
         private bool _runSaved;
         private bool _markersOn = false;
-        private bool _fullscreen;       
+        private bool _fullscreen;
+
+        private long _lastRecvMs;
 
         // Кольцо прицела: создаётся один раз, дальше — только Display/Erase
         // на смене состояния и MoveCrosshair каждый кадр (дешёвая матрица)
@@ -73,7 +76,6 @@ namespace Snake3D
 
         // ── NET ── сетевое состояние окна
         private SnakeGameShadow? _shadow;      // только у гостя
-        private double _netAcc;                // аккумулятор рассылки снапшотов (хост)
         private int _snapTick;
 
         private bool _netL, _netR, _netU, _netD;
@@ -211,12 +213,14 @@ namespace Snake3D
             _netGuest = netGuest;          // признак гостя — из параметра
             if (!netGuest)
             {
-                // Обычная (несетевая) игра: гасим сетевые флаги —
-                // клавиатура работает локально. Гостю MySeat не трогаем:
-                // он нужен для тени и камеры
-                NetSession.Role = NetRole.None;
-                NetSession.MySeat = -1;
-                _netL = _netR = _netU = _netD = false;
+                // Обычная игра из меню: гасим сетевые флаги. Но хост из лобби
+                // проходит через ту же ветку — его роль затирать нельзя
+                if (NetSession.Role != NetRole.Host)
+                {
+                    NetSession.Role = NetRole.None;
+                    NetSession.MySeat = -1;
+                    _netL = _netR = _netU = _netD = false;
+                }
             }
 
             // 1. Сетка + единственная подгонка камеры (небо — внутри, после FitScene)
@@ -954,6 +958,20 @@ namespace Snake3D
             // ── NET ── гость: кадр рисует тень, локальной логики нет
             if (_netGuest || NetSession.Role == NetRole.Guest)
             {
+                // FIX: TickRender обязан идти каждый кадр и у гостя —
+                // Apply только кладёт данные в буферы, вся расстановка
+                // сегментов, кораблей и камеры живёт в TickRender.
+                // FIX 2: try/catch — если свой бот умер или хост сделал Reset,
+                // FollowHead по несуществующему слоту не должен уносить процесс
+                try
+                {
+                    _shadow?.TickRender();
+                }
+                catch (Exception ex)
+                {
+                    System.Diagnostics.Trace.WriteLine("[Shadow] ошибка TickRender: " + ex);
+                }
+
                 _viewport?.Proxy?.Redraw();   // раз в кадр, а не 20 раз в секунду из Apply
                 _onFrameWatch.Stop();
                 return;
@@ -972,18 +990,24 @@ namespace Snake3D
 
             _game.Frame(dt);
 
-            // ── NET ── хост: рассылка состояния ~20 раз в секунду
+            // ── NET ── хост: рассылка состояния — ровно один снапшот на логический тик
+            // FIX: раньше _netAcc копил время независимо от _logicAccumulator, и
+            // снапшот уходил до или после тика — содержимое плавало относительно метки.
+            // Теперь снапшот уходит только когда Update() его пометил, и метится
+            // номером того самого тика: содержимое и метка совпадают всегда
             if (NetSession.Role == NetRole.Host && NetSession.Client != null)
             {
-                _netAcc += dt;
-                if (_netAcc >= 0.05)
+                if (_game.SnapshotReady)
                 {
-                    _netAcc = 0;
-                    _snapTick++;
+                    _game.SnapshotReady = false;
+                    _snapTick = _game.LogicTick;
                     var w = new LiteNetLib.Utils.NetDataWriter();
                     NetSnapshot.Write(w, _game, _snapTick);
-                    NetSession.Client.Broadcast(w);
-                    System.Diagnostics.Trace.WriteLine($"[Net→] снапшот {_snapTick}, байт={w.Length}");  //датчик
+                    // FIX: снапшот — НЕ надёжный пакет. Потеря тика не страшна:
+                    // следующий тик его заменяет, а ReliableOrdered тормозит всю очередь
+                    // на ретрансмиссии на 200–600 мс — именно это и было рывком
+                    NetSession.Client.Broadcast(w, DeliveryMethod.Unreliable);
+                    System.Diagnostics.Trace.WriteLine($"[Net→] снапшот {_snapTick}, байт={w.Length}");
                 }
             }
 
@@ -1288,15 +1312,47 @@ namespace Snake3D
             PreviewKeyDown += SnakeView_PreviewKeyDown;
         }
 
-        // ── NET ── снапшоты приходят из сетевого потока — Apply гоняем в UI-потоке
+        // ── NET ── приём снапшотов: коалесценция + честное время прихода
+        private bool _applyPending;
+        private byte[]? _pendingData;
+        private long _pendingArrival;
+
         private void OnSnapshotReceived(LiteNetLib.Utils.NetDataReader reader)
         {
-            System.Diagnostics.Trace.WriteLine($"[Net←] снапшот, байт={reader.AvailableBytes}");  //датчик
-            var shadow = _shadow;
-            if (shadow == null) return;
+            // FIX: reader живёт только внутри колбэка, снимаем копию сразу.
+            // Время прихода фиксируем ЗДЕСЬ, а не в Apply на диспетчере
+            byte[] copy = reader.GetRemainingBytes();
+            long arrivalMs = Environment.TickCount64;
+
+            // FIX v5: датчик доставки — если между пакетами пауза больше 200 мс,
+            // печатаем её. Так увидим, релей это или коалесценция на нашей стороне
+            long nowMs = Environment.TickCount64;
+            long gap = _lastRecvMs == 0 ? 0 : nowMs - _lastRecvMs;
+            _lastRecvMs = nowMs;
+            if (gap > 200)
+                System.Diagnostics.Trace.WriteLine($"[Net←] пауза доставки {gap} мс");
+
+            // FIX: если Apply ещё в очереди диспетчера — заменяем данные последним
+            // снапшотом вместо того, чтобы копить очередь и применять всё подряд
+            if (_applyPending)
+            {
+                _pendingData = copy;
+                _pendingArrival = arrivalMs;
+                return;
+            }
+
+            _applyPending = true;
+            _pendingData = copy;
+            _pendingArrival = arrivalMs;
+
             Dispatcher.BeginInvoke(new Action(() =>
             {
-                try { shadow.Apply(reader); }
+                var data = _pendingData;
+                long arrival = _pendingArrival;
+                _pendingData = null;
+                _applyPending = false;
+                if (data == null) return;
+                try { _shadow?.Apply(data, arrival); }
                 catch (Exception ex)
                 {
                     System.Diagnostics.Trace.WriteLine("[Net] ошибка Apply: " + ex.Message);
@@ -1307,16 +1363,35 @@ namespace Snake3D
         // ── NET ── хост принял ввод гостя → команда его боту
         private void OnNetInput(int seat, byte code)
         {
-            if (code == InputCode.TapModeOn) { _game.SetGuestTapMode(seat, true); return; }
-            if (code == InputCode.TapModeOff) { _game.SetGuestTapMode(seat, false); return; }
+            if (code == InputCode.TapModeOn) { _game?.SetGuestTapMode(seat, true); return; }
+            if (code == InputCode.TapModeOff) { _game?.SetGuestTapMode(seat, false); return; }
 
             if (_game == null || seat <= 0) return;
             int botIdx = seat - 1;
             if (botIdx >= _game.Bots.Count) return;
             var bot = _game.Bots[botIdx];
 
-            if (code == InputCode.Fire) bot.NetFireWanted = true;
-            else bot.NetTurn = code;
+            // FIX: раньше здесь стоял ранний выход при !bot.IsAlive — из-за него
+            // отпуск зажатой клавиши мог потеряться. У GuestTurnUp своя защита,
+            // отпуск обрабатываем даже для умирающего бота
+            if (bot == null) return;
+
+            if (code == InputCode.Fire) { bot.NetFireWanted = true; return; }
+
+            // FIX: отпуск (ReleaseFlag | направление) — снимаем флаг и отдаём
+            // чистое направление в GuestTurnUp: там таблица _guestKeys, гашение
+            // NetYawRate/NetPitchRate и тап-логика уже готовы
+            if ((code & InputCode.ReleaseFlag) != 0)
+            {
+                byte dir = (byte)(code & ~InputCode.ReleaseFlag);
+                if (dir != 0) _game.GuestTurnUp(seat, dir);
+                return;
+            }
+
+            // FIX: нажатие — в GuestTurnDown: он ставит NetYawRate/NetPitchRate,
+            // и бот доворачивает на каждом тике, ровно как локальный игрок.
+            // Прежний bot.NetTurn = code давал только тап 90°
+            _game.GuestTurnDown(seat, code);
         }
 
         // ── NET ── хост закрыл комнату — гость выходит

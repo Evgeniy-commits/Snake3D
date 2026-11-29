@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Threading;
 using LiteNetLib;
 
 namespace Snake3D.Net
@@ -8,6 +9,15 @@ namespace Snake3D.Net
         private readonly NetManager _net;
         private readonly EventBasedNetListener _listener;
         private NetPeer? _server;
+
+        // ← FIX: поллинг переезжает с UI-потока на выделенный фоновый поток.
+        // DispatcherTimer голодал под рендером WPF — Poll() вызывался рывками
+        // с паузами 200–2200 мс ([NetPOLL]), пакеты копились в сокете и
+        // выгружались пачками. Отсюда рывки на госте
+        private Thread? _pollThread;
+        private volatile bool _running;
+
+        private long _lastPollMs;
 
         public event Action? Connected;
         public event Action<string>? Disconnected;
@@ -49,6 +59,40 @@ namespace Snake3D.Net
         {
             if (!_net.IsRunning) _net.Start();
             _server = _net.Connect(host, port, key);
+
+            // ← FIX: сетевой поток запускается один раз, при первом Connect
+            if (_pollThread == null)
+            {
+                _running = true;
+                _pollThread = new Thread(PollLoop)
+                {
+                    IsBackground = true,
+                    Name = "LiteNetLibPoll"
+                };
+                _pollThread.Start();
+            }
+        }
+
+        private void PollLoop()
+        {
+            // Датчик теперь мерит здоровье самого сетевого потока.
+            // Если он молчит — Poll не голодает, и все паузы в [Net←]
+            // означают лишь занятый UI-поток в момент обработки,
+            // а не копящиеся пакеты
+            while (_running)
+            {
+                long now = Environment.TickCount64;
+                if (_lastPollMs != 0)
+                {
+                    long gap = now - _lastPollMs;
+                    if (gap > 200)
+                        System.Diagnostics.Trace.WriteLine($"[NetPOLL] пауза {gap} мс");
+                }
+                _lastPollMs = now;
+
+                _net.PollEvents();
+                Thread.Sleep(10);
+            }
         }
 
         public void Send(byte[] data, bool reliable) =>
@@ -56,8 +100,15 @@ namespace Snake3D.Net
                 ? DeliveryMethod.ReliableOrdered
                 : DeliveryMethod.Unreliable);
 
-        public void Poll() => _net.PollEvents();
+        // ← FIX: пусто — поллинг теперь живёт в фоновом потоке,
+        // интерфейсный метод оставлен для совместимости
+        public void Poll() { }
 
-        public void Dispose() => _net.Stop();
+        public void Dispose()
+        {
+            _running = false;
+            _pollThread?.Join(200);
+            _net.Stop();
+        }
     }
 }

@@ -11,6 +11,11 @@ var rooms = new Dictionary<string, Room>();
 var membership = new Dictionary<NetPeer, Member>();
 var rand = new Random();
 
+// FIX: консоль на каждый пакет может блокировать обработчик на сотни мс
+// (перенаправленный вывод, буфер, окно VS) — печаем сводку раз в секунду
+int fwdCount = 0;
+var lastFwdStat = DateTime.Now;
+
 var listener = new EventBasedNetListener();
 var server = new NetManager(listener)
 {
@@ -95,22 +100,30 @@ listener.NetworkReceiveEvent += (peer, reader, channel, method) =>
             byte[] body = new byte[rest];
             reader.GetBytes(body, rest);
 
-            // ГЛАВНАЯ ПРАВКА: тег возвращаем на место — пакет уходит ЦЕЛИКОМ
+            // тег возвращаем на место — пакет уходит ЦЕЛИКОМ
             byte[] fwd = new byte[rest + 1];
             fwd[0] = tag;
             Array.Copy(body, 0, fwd, 1, rest);
 
+            // FIX: вместо строки на каждый пакет — счётчик и сводка раз в секунду.
+            // Console.WriteLine на 15 пак/с потенциально блокирует обработчик
+            // и даёт паттерн «пауза → пачка», совпадающий с рывками
+            fwdCount++;
+            if ((DateTime.Now - lastFwdStat).TotalMilliseconds > 1000)
+            {
+                Console.WriteLine($"fwd: {fwdCount} пак/с");
+                fwdCount = 0;
+                lastFwdStat = DateTime.Now;
+            }
+
             if (m.IsHost)
             {
-                int guests = 0;
                 foreach (var p in room.Members)
-                    if (!p.Equals(peer)) { p.Send(fwd, method); guests++; }
-                Console.WriteLine($"fwd: тег {tag}, {fwd.Length} б — хост → {guests} гостям");
+                    if (!p.Equals(peer)) p.Send(fwd, method);
             }
             else
             {
                 room.Host.Send(fwd, method);
-                Console.WriteLine($"fwd: тег {tag}, {fwd.Length} б — гость → хост");
             }
         }
         catch (Exception ex)
@@ -124,7 +137,7 @@ string NewCode()
 {
     const string abc = "ACDEFGHJKLMNPQRTUVWXY345679";
     Span<char> c = stackalloc char[5];
-    for (int i = 0; i < 5; i++) c[i] = abc[rand.Next(abc.Length)];
+    for (int i = 0; i < abc.Length; i++) c[i] = abc[rand.Next(abc.Length)];
     return new string(c);
 }
 

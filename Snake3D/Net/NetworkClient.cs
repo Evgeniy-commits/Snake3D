@@ -1,6 +1,7 @@
-﻿using System;
-using System.Windows.Threading;
+﻿using LiteNetLib;
 using LiteNetLib.Utils;
+using System;
+using System.Windows.Threading;
 
 namespace Snake3D.Net
 {
@@ -38,8 +39,12 @@ namespace Snake3D.Net
         private int _helloPending;
         private DateTime _lastHelloSent;
 
+        private long _lastRawMs;
+
         // Хост: имя гостя → его место (1..N). Повторный HELLO не создаёт второе место
         private readonly Dictionary<string, int> _seatByGuest = new();
+
+        private readonly Dispatcher _ui = Dispatcher.CurrentDispatcher;
 
         public bool IsAlive => !_disposed;
 
@@ -60,16 +65,23 @@ namespace Snake3D.Net
             Name = string.IsNullOrWhiteSpace(playerName) ? "player" : playerName.Trim();
 
             _transport = new LiteNetLibTransport();
-            _transport.Connected += () => RelayConnected?.Invoke();
-            _transport.Disconnected += r => RelayDisconnected?.Invoke(r);
-            _transport.Received += OnPacket;
 
-            _timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(15) };
+            // ← FIX: Connected/Disconnected приходят с сетевого потока.
+            // Их обработчики трогают UI (кнопки, текст ошибок, окна) —
+            // маршалируем в UI-поток так же, как и Received
+            _transport.Connected += () => _ui.BeginInvoke(
+                new Action(() => RelayConnected?.Invoke()), DispatcherPriority.Send);
+            _transport.Disconnected += r => _ui.BeginInvoke(
+                new Action(() => RelayDisconnected?.Invoke(r)), DispatcherPriority.Send);
+
+            _transport.Received += data => _ui.BeginInvoke(
+                new Action(() => OnPacket(data)), DispatcherPriority.Send);
+
+            // таймер ретрая HELLO — как раньше
+            _timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(300) };
             _timer.Tick += (_, _) =>
             {
-                _transport.Poll();
-
-                if (_helloPending == 1 && (DateTime.UtcNow - _lastHelloSent).TotalMilliseconds >= 300)
+                if (_helloPending == 1)
                 {
                     _lastHelloSent = DateTime.UtcNow;
                     _w.Reset();
@@ -109,6 +121,13 @@ namespace Snake3D.Net
         public void Broadcast(NetDataWriter packet) =>
             _transport.Send(packet.CopyData(), reliable: true);
 
+        // FIX: перегрузка с выбором доставки. Снапшоты шлём ненадёжно:
+        // ReliableOrdered тормозит очередь на ретрансмиссии при потере пакета
+        // (паузы 200–600 мс между снапшотами = рывки на госте).
+        // Потерянный тик не надо повторять — следующий его заменяет
+        public void Broadcast(NetDataWriter packet, DeliveryMethod method) =>
+            _transport.Send(packet.CopyData(), reliable: method != DeliveryMethod.Unreliable);
+
         // Гость: ввод со своим местом. Релей не добавляет адрес отправителя —
         // seat едет в пакете, иначе хост не поймёт, чей бот повернуть
         public void SendInput(byte code)
@@ -123,6 +142,17 @@ namespace Snake3D.Net
 
         private void OnPacket(byte[] data)
         {
+            // FIX: датчик нижнего уровня — мерит паузы ДО диспетчеризации.
+            // Если он молчит, а [Net←] в SnakeView кричит — виноват внутренний путь
+            long nowMs = Environment.TickCount64;
+            if (_lastRawMs != 0)
+            {
+                long gap = nowMs - _lastRawMs;
+                if (gap > 200)
+                    System.Diagnostics.Trace.WriteLine($"[NetRAW] пауза {gap} мс");
+            }
+            _lastRawMs = nowMs;
+
             var r = new NetDataReader(data);
             byte tag = r.GetByte();
             System.Diagnostics.Trace.WriteLine($"[Net] гостю: tag={tag}");
@@ -182,7 +212,17 @@ namespace Snake3D.Net
                     break;
 
                 case NetTags.SNAPSHOT:
-                    if (NetSession.Role == NetRole.Guest) SnapshotReceived?.Invoke(r);
+                    if (NetSession.Role == NetRole.Guest)
+                    {
+                        // FIX: если обработчик снапшота ест > 100 мс, он душит Poll()
+                        // в DispatcherTimer — и все следующие пакеты копятся в очереди
+                        long sw = System.Diagnostics.Stopwatch.GetTimestamp();
+                        SnapshotReceived?.Invoke(r);
+                        long ms = (long)((System.Diagnostics.Stopwatch.GetTimestamp() - sw)
+                                         * 1000.0 / System.Diagnostics.Stopwatch.Frequency);
+                        if (ms > 100)
+                            System.Diagnostics.Trace.WriteLine($"[NetHND] обработка снапшота {ms} мс");
+                    }
                     break;
 
                 case NetTags.INPUT:

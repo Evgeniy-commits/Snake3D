@@ -117,6 +117,10 @@ namespace Snake3D
             Health = GameConfig.Bot.MaxHealth;
             ShieldActive = false;
             BoostActive = false;
+            NetControlled = false;   // после респауна бот снова под ИИ до первого ввода гостя
+            NetTurn = 0;
+            NetFireWanted = false;
+            NetYawRate = 0; NetPitchRate = 0;
             RegisterInProxy();
             _proxy.SetBotColor(Id, TailColor[0], TailColor[1], TailColor[2]);
         }
