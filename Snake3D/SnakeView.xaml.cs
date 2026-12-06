@@ -44,6 +44,11 @@ namespace Snake3D
         private bool _won;        // последняя партия в миссии: победа или смерть
         private bool _campaignDone;
         private bool _runSaved;
+
+        // ── SAVE: имя игрока текущей миссии — ключ в MissionSaveStore.
+        // Заполняется из опций меню/лобби перед StartMission
+        private string _missionName = "";
+
         private bool _markersOn = false;
         private bool _fullscreen;
 
@@ -77,6 +82,8 @@ namespace Snake3D
         // ── NET ── сетевое состояние окна
         private SnakeGameShadow? _shadow;      // только у гостя
         private int _snapTick;
+        // FIX NET-BIG: сборщик снапшотных чанков
+        private readonly Snake3D.Net.SnapshotAssembler _snapAssembler = new();
 
         private bool _netL, _netR, _netU, _netD;
         private bool _netTapTurn;
@@ -87,6 +94,8 @@ namespace Snake3D
         private readonly Dictionary<int, int> _seatShips = new();
 
         private int _lastNetHealth = GameConfig.Health.MaxHits;
+
+        private GameOptions? _hostOptions;
 
         public SnakeView(bool netGuest = false)
         {
@@ -143,15 +152,41 @@ namespace Snake3D
                 try { _viewport.Proxy?.SetBackgroundColor(2, 2, 5); }   // тёмный космос СРАЗУ
                 catch { }
 
-                // ── NET ── гость: без меню, сразу сцена-тень и подписка на снапшоты
+                // ── NET ── гость: сцену строим ТОЛЬКО после прихода настроек хоста
                 if (_netGuest)
                 {
-                    // FIX SHIP: плеерские части гостя показывают КОРАБЛЬ ХОСТА — их двигает
-                    // тень через PlaceShip, камера следит за слотом 0. Свой корабль гостя
-                    // уже уехал в HELLO (NetSession.MyShipIndex) и встанет в блок его бота
                     GameConfig.Ship.Selected = NetSession.HostShipIndex;
-                    BuildScene(new GameOptions { WallsOn = true, Speed = 1.0, ArenaSize = 120.0, GridStep = 2.5 },
-                               netGuest: true);
+
+                    if (NetSession.Client != null)
+                    {
+                        NetSession.Client.OptionsReceived += OnNetOptions;
+
+                        // OPTS: пакет мог прийти до подписки — забираем из кэша
+                        var cached = NetSession.Client.TakeCachedOptions();
+                        if (cached != null) OnNetOptions(cached);
+                    }
+
+                    StatusText.Text = "Сеть: ждём настройки хоста…";
+
+                    // Фолбэк: хост старой сборки OPTS не шлёт — через 10 сек строим дефолт.
+                    // Второй раз таймер объявлять нельзя — потому и «already defined»
+                    var fallback = new DispatcherTimer { Interval = TimeSpan.FromSeconds(10) };
+                    fallback.Tick += (s, e) =>
+                    {
+                        fallback.Stop();
+                        if (_shadow == null)
+                        {
+                            System.Diagnostics.Trace.WriteLine("[Net] OPTS не дождались — строю дефолт");
+                            BuildScene(new GameOptions
+                            {
+                                WallsOn = true,
+                                Speed = 1.0,
+                                ArenaSize = 120.0,
+                                GridStep = 2.5
+                            }, netGuest: true);
+                        }
+                    };
+                    fallback.Start();
                     return;
                 }
 
@@ -344,6 +379,7 @@ namespace Snake3D
                     _finished = true;                 // чтобы Space сделал рестарт, а не Start()
                     _won = false;                     // смерть не победа
                     SaveRun();                        // рекорд пишется при любом исходе
+                    SaveMissionProgress(won: true);
                     Audio.Service.StopFlight();
                     Audio.Service.StopMusic();          // Stop, не Pause — чтобы следующий старт дал новую музыку
                     Audio.Service.PlaySfx("gameover");
@@ -355,6 +391,7 @@ namespace Snake3D
                 _finished = true;
                 _won = true;
                 SaveRun();
+                SaveMissionProgress(won: true);
                 Audio.Service.StopFlight();
                 Audio.Service.StopMusic();
                 Audio.Service.PlaySfx("victory");
@@ -370,6 +407,17 @@ namespace Snake3D
             // Источник опций — opt из меню, отдельного _game.Options нет.
             _game.ApplyOptions(opt);
             GameConfig.Difficulty.Current = opt.Difficulty;
+
+            // ── SAVE: запоминаем, за кого играем — без имени прогресс не пишется
+            _missionName = opt.MissionName;
+
+            // OPTS: сцена хоста построена — разослать настройки гостям.
+            // Повторные посылки безвредны: гость строит сцену только один раз
+            if (NetSession.Role == NetRole.Host)
+            {
+                _hostOptions = opt;
+                SendNetOptions(opt);
+            }
 
             if (opt.Mode == GameMode.Mission)
             {
@@ -437,15 +485,16 @@ namespace Snake3D
                     ArenaSize = 120.0,
                     GridStep = 2.5,
                     Speed = 1.0,              // множитель скорости; сверь со смыслом поля в ApplyOptions
-                    CrystalCount = 20,
-                    MinesCount = 10,
-                    BotCount = 3,
+                    CrystalCount = 200,
+                    MinesCount = 100,
+                    BotCount = 5,
                     WallsOn = true,
                     Difficulty = GameDifficulty.Normal,
                     CockpitView = false,
                     TapControl = false,
                     Fullscreen = false
                 };
+                _hostOptions = opt;
                 BuildScene(opt);
             }
             catch (Exception ex)
@@ -468,6 +517,41 @@ namespace Snake3D
                     Date = DateTime.Now.ToString("yyyy-MM-dd HH:mm")
                 }
             );
+        }
+
+        // ── SAVE: прогресс кампании → missions.json.
+        // won=true: сохраняем СЛЕДУЮЩУЮ миссию — резюм продолжит с неё.
+        // won=false: сохраняем текущий уровень — рестарт с него же.
+        // Внутри Save() стоит Math.Max, поэтому случайные повторные записи
+        // прогресс не откатят
+        private void SaveMissionProgress(bool won)
+        {
+            if (_game == null || _game.Mode != GameMode.Mission) return;
+            if (string.IsNullOrWhiteSpace(_missionName)) return;   // Save() сам молчит на пустом имени
+
+            int savedLevel;
+            if (!won)
+            {
+                // смерть — резюм на том же уровне
+                savedLevel = GameConfig.Mission.Level;
+            }
+            else
+            {
+                // победил последний уровень — кампания закрыта, резюм начнёт заново
+                if (GameConfig.Mission.Level >= GameConfig.Mission.MaxLevel)
+                {
+                    _campaignDone = true;          // теперь Space = новая кампания
+                    savedLevel = 1;
+                }
+                else
+                {
+                    savedLevel = Math.Min(GameConfig.Mission.Level + 1, GameConfig.Mission.MaxLevel);
+                }
+            }
+
+            MissionSaveStore.Save(_missionName, savedLevel, _game.Score);
+            System.Diagnostics.Trace.WriteLine(
+                $"[Save] прогресс: игрок={_missionName}, миссия={savedLevel}, счёт={_game.Score}");
         }
 
         private void SnakeView_PreviewKeyDown(object sender, KeyEventArgs e)
@@ -530,17 +614,30 @@ namespace Snake3D
                         {
                             // Победа в миссии: Space = следующая миссия.
                             // NextMission сам решит — уровень+1 или финал
-                            _won = false;
-                            _game.NextMission();
-                            _viewport?.Proxy?.SetBackgroundColor(2, 2, 5);
-                            SnapCameraAfterReset();
-                            if (_game.IsRunning)
+                            if (_won)
                             {
-                                Audio.Service.StartMusic();
-                                Audio.Service.StartFlight();
-                                StatusText.Text = "Идёт игра!";
+                                _won = false;
+                                _game.NextMission();
+                                _campaignDone = _game.CampaignDone;   // финал последней миссии → флаг из игры
+                                _viewport?.Proxy?.SetBackgroundColor(2, 2, 5);
+                                SnapCameraAfterReset();
+                                if (_game.IsRunning)
+                                {
+                                    Audio.Service.StartMusic();
+                                    Audio.Service.StartFlight();
+                                    StatusText.Text = "Идёт игра!";
+                                }
+                                break;
                             }
-                            break;
+                            else
+                            {
+                                // смерть: рестарт текущего уровня
+                                _game.StartMission(GameConfig.Mission.Level, 0, autoStart: false);
+                                _viewport?.Proxy?.SetBackgroundColor(2, 2, 5);
+                                SnapCameraAfterReset();
+                                StatusText.Text = "Space — старт";
+                                break;
+                            }
                         }
 
                         if (_campaignDone)
@@ -578,6 +675,7 @@ namespace Snake3D
                             _game.Reset();
                             SnapCameraAfterReset();
                             SendNetShipConfig();
+                            if (_hostOptions != null) SendNetOptions(_hostOptions);
                         }
 
 
@@ -663,6 +761,7 @@ namespace Snake3D
                                 _finished = false;
                                 _game.ApplyOptions(menu.Options);
                                 GameConfig.Difficulty.Current = menu.Options.Difficulty;
+                                _missionName = menu.Options.MissionName;
 
                                 if (menu.Options.Mode == GameMode.Mission)
                                     _game.StartMission(menu.Options.MissionResumeLevel,
@@ -825,6 +924,8 @@ namespace Snake3D
 
                     if (_shadow.MyDead)
                         StatusText.Text = "Ты уничтожен — ждём рестарт хоста";
+                    else
+                        StatusText.Text = "Сеть: игра идёт";
 
                     // дельта health → вспышки: упало — красная; восстановилось под щитом — синяя
                     int hp = _shadow.MyHealth;
@@ -856,24 +957,47 @@ namespace Snake3D
             _game.Frame(dt);
 
             // ── NET ── хост: рассылка состояния — ровно один снапшот на логический тик
-            // FIX: раньше _netAcc копил время независимо от _logicAccumulator, и
-            // снапшот уходил до или после тика — содержимое плавало относительно метки.
-            // Теперь снапшот уходит только когда Update() его пометил, и метится
-            // номером того самого тика: содержимое и метка совпадают всегда
+            // FIX: снапшот уходит только когда Update() его пометил, метится номером
+            // того самого тика: содержимое и метка совпадают всегда
             if (NetSession.Role == NetRole.Host && NetSession.Client != null)
             {
                 if (_game.SnapshotReady)
                 {
                     _game.SnapshotReady = false;
-                    _snapTick = _game.LogicTick;                    
+                    _snapTick = _game.LogicTick;
 
                     var w = new LiteNetLib.Utils.NetDataWriter();
                     NetSnapshot.Write(w, _game, _snapTick);
-                    // FIX: снапшот — НЕ надёжный пакет. Потеря тика не страшна:
-                    // следующий тик его заменяет, а ReliableOrdered тормозит всю очередь
-                    // на ретрансмиссии на 200–600 мс — именно это и было рывком
-                    NetSession.Client.Broadcast(w, DeliveryMethod.Unreliable);
-                    System.Diagnostics.Trace.WriteLine($"[Net→] снапшот {_snapTick}, байт={w.Length}");
+                    byte[] snapshotBytes = w.CopyData();
+
+                    // FIX NET-BIG: снапшот — НЕ надёжный пакет (ReliableOrdered тормозит
+                    // очередь на ретрансмиссиях — это был рывок). Но Unreliable не дробит
+                    // пакеты больше ~1023 байт и бросает TooBigPacketException. Отсюда:
+                    // короткий снапшот уходит как раньше, длинный — чанками
+                    try
+                    {
+                        if (snapshotBytes.Length <= 1000)
+                        {
+                            // быстрый путь: без изменений
+                            NetSession.Client.Broadcast(w, DeliveryMethod.Unreliable);
+                        }
+                        else
+                        {
+                            foreach (var chunk in SnapshotChunker.Split(_snapTick, snapshotBytes))
+                            {
+                                var cw = new LiteNetLib.Utils.NetDataWriter();
+                                cw.Put(chunk);
+                                NetSession.Client.Broadcast(cw, DeliveryMethod.Unreliable);
+                            }
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        System.Diagnostics.Trace.WriteLine($"[Net→] send failed: {ex.GetType().Name}: {ex.Message}");
+                    }
+
+                    System.Diagnostics.Trace.WriteLine($"[Net→] снапшот {_snapTick}, байт={snapshotBytes.Length}" +
+                        (snapshotBytes.Length > 900 ? $" → чанков {SnapshotChunker.Split(_snapTick, snapshotBytes).Count}" : ""));
                 }
             }
 
@@ -1114,6 +1238,7 @@ namespace Snake3D
                     NetSession.Client.SnapshotReceived -= OnSnapshotReceived;
                     NetSession.Client.RoomClosed -= OnRoomClosed;
                     NetSession.Client.ShipConfigReceived -= OnShipConfig;   // FIX SHIP
+                    NetSession.Client.OptionsReceived -= OnNetOptions;
                 }
                 if (!_netGuest)
                 {
@@ -1296,6 +1421,53 @@ namespace Snake3D
             System.Diagnostics.Trace.WriteLine("[Net→] SHIPCFG разослан");
         }
 
+        // OPTS: настройки партии от хоста → строим гостевую сцену один раз
+        private void OnNetOptions(LiteNetLib.Utils.NetDataReader r)   // ← LiteNetLib.Utils!
+        {
+            try
+            {
+                var opt = new GameOptions
+                {
+                    Mode = (GameMode)r.GetByte(),
+                    ArenaSize = r.GetFloat(),
+                    GridStep = r.GetFloat(),
+                    Speed = r.GetFloat(),
+                    CrystalCount = r.GetUShort(),
+                    MinesCount = r.GetUShort(),
+                    BotCount = r.GetByte(),
+                    WallsOn = r.GetByte() == 1,
+                    Difficulty = (GameDifficulty)r.GetByte(),
+                    Fullscreen = false   // локальная настройка гостя, не хоста
+                };
+
+                // страховка от мусора/битых значений
+                if (opt.ArenaSize < 60 || opt.ArenaSize > 400) opt.ArenaSize = 120.0;
+                if (opt.GridStep < 1.0 || opt.GridStep > 10.0) opt.GridStep = 2.5;
+                if (opt.Speed <= 0) opt.Speed = 1.0;
+
+                System.Diagnostics.Trace.WriteLine(
+                    $"[Net] OPTS: режим={opt.Mode}, арена={opt.ArenaSize}, сетка={opt.GridStep}");
+
+                Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    if (_netGuest && _shadow == null)
+                        BuildScene(opt, netGuest: true);
+                    else if (_netGuest)
+                    {
+                        // сцена уже стоит (фолбэк): геометрию арены на лету не пересобрать,
+                        // но скорость/режим применить можем — и видно в трейсе, что пакет доехал
+                        _game?.ApplyOptions(opt);
+                        System.Diagnostics.Trace.WriteLine(
+                            "[Net] OPTS: сцена уже построена фолбэком — применил скорость/режим, арена до рестарта");
+                    }
+                }));
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Trace.WriteLine("[Net] OPTS: " + ex.Message);
+            }
+        }
+
         // FIX SHIP: карта «место → вариант» для старта сетевой игры
         private Dictionary<int, int> CollectSeatShips()
         {
@@ -1304,6 +1476,26 @@ namespace Snake3D
                 for (int s = 1; s <= NetSession.Client.GuestCount; s++)
                     d[s] = NetSession.Client.GuestShipIndex(s);
             return d;
+        }
+
+        // OPTS: разослать гостям настройки партии. ReliableOrdered —
+        // гость обязан получить их до первого снапшота
+        private void SendNetOptions(GameOptions opt)
+        {
+            if (NetSession.Client == null) return;
+            var w = new LiteNetLib.Utils.NetDataWriter();
+            w.Put(NetTags.OPTS);
+            w.Put((byte)opt.Mode);
+            w.Put((float)opt.ArenaSize);
+            w.Put((float)opt.GridStep);
+            w.Put((float)opt.Speed);
+            w.Put((ushort)opt.CrystalCount);
+            w.Put((ushort)opt.MinesCount);
+            w.Put((byte)opt.BotCount);
+            w.Put((byte)(opt.WallsOn ? 1 : 0));
+            w.Put((byte)opt.Difficulty);
+            NetSession.Client.Broadcast(w, DeliveryMethod.ReliableOrdered);
+            System.Diagnostics.Trace.WriteLine("[Net→] OPTS разосланы");
         }
 
         // ── NET ── хост закрыл комнату — гость выходит

@@ -3670,12 +3670,12 @@ namespace Snake3DViewer
 			// Корпус игрока (id < 60): выигрывает тест глубины у хвостов ботов,
 			// проходящих сквозь корабль — иначе куски корпуса «отрезаются»
 			// на пересечениях. Офсет микроскопический, визуального сдвига нет
-			if (id < 60)
-			{
+			//if (id < 60)
+			//{
 				ais->SetPolygonOffsets(1, 2.0f, 2.0f);   // 1 = Aspect_POLYGON_OFFSET_FILL
 				System::Diagnostics::Trace::WriteLine(System::String::Format(
 					"[AddShipPart] часть {0}: офсет применён", id));
-			}
+			//}
 
 			_shipParts->Bind(id, ais);
 			if (id == 7) _enginePart() = ais;

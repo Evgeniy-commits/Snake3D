@@ -11,7 +11,7 @@ namespace Snake3D
     // живёт здесь. Локальные копии значений запрещены — только ссылка.
     public static class GameConfig
     {
-        public const double DefaultArenaSize = 100.0;
+        public const double DefaultArenaSize = 120.0;
         public const double DefaultGridStep = 5.0;
         public const double SegmentRadius = 0.5;
         public const double FoodRadius = 0.8;

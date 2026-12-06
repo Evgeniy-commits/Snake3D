@@ -1,6 +1,7 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Text;
@@ -18,44 +19,95 @@ namespace Snake3D.Net
         public static string RoomCode = "";
         public static int MySeat = -1;
         public static int HostShipIndex;   // индекс варианта корабля хоста из кастомайзера
+        public static int MyShipIndex = 0;
 
-        // Оба известных адреса релея: домашняя сеть и раздача телефона
-        private const string RelayHome = "192.168.1.101";
-        private const string RelayPhone = "10.94.99.51";
+        // OPTS: выбор из лобби хоста — живёт между закрытием лобби и постройкой сцены.
+        // Nullable: гость и старые сценарии его не заполняют — читатели обязаны дать фолбэк
+        public static GameOptions? HostOptions;
 
-        public static string RelayHost => PickRelay();
+        // FIX NET-WAN: маршрут снаружи, через проброс роутера.
+        // DDNS-имя вместо IP — переживёт смену динамического адреса провайдера
+        private const string RelayInternet = "snakehome.mercusysddns.com";
+
+        // FIX NET-LAN: локальный адрес релея больше не хранится — он обнаруживается
+        // широковещательным запросом. Работает в любой сети: домашняя, раздача
+        // телефона, чужой Wi-Fi. Не ответил никто — значит мы снаружи
+        private const int DiscoveryPort = 11001;
+        private const string DiscoveryQuery = "SNAKE3D_DISCOVER?";
+        private const string DiscoveryAnswer = "SNAKE3D_RELAY_HERE";
+
         public const int RelayPort = 11000;
         public const string Key = "snake3d-v1";
 
-        // Смотрим свой IPv4: если в подсети 10.94 — телефонная раздача,
-        // иначе — домашняя. Правило простое, но надёжнее ручного
-        // переключения: однажды забытая константа дала бы час тупой отладки.
-
-        // FIX SHIP: корабль, выбранный в кастомайзере ДО входа в сеть.
-        // GameConfig.Ship.Selected после WELCOME показывает корабль хоста
-        // (модель для плеерских частей), поэтому свой выбор храним отдельно
-        public static int MyShipIndex = 0;
+        private static string? _relayHost;
+        public static string RelayHost
+        {
+            get
+            {
+                if (_relayHost == null)
+                {
+                    _relayHost = DiscoverRelay(1500);
+                    if (_relayHost == null) _relayHost = RelayInternet;
+                    Console.WriteLine($"[Net] Relay selected: {_relayHost}");
+                }
+                return _relayHost;
+            }
+        }
 
         private static string PickRelay()
         {
-            string fallback = RelayHome;
-            bool haveHome = false, havePhone = false;
+            var local = DiscoverRelay(1500);
+            if (local != null) return local;
+            return RelayInternet;
+        }
 
-            foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
+        private static string? DiscoverRelay(int timeoutMs)
+        {
+            try
             {
-                if (ni.OperationalStatus != OperationalStatus.Up) continue;
-                if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
+                using var sock = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+                sock.EnableBroadcast = true;
+                sock.ReceiveTimeout = timeoutMs;
+                sock.Bind(new IPEndPoint(IPAddress.Any, 0));
 
-                foreach (var addr in ni.GetIPProperties().UnicastAddresses)
+                // целевые адреса: общий broadcast + направленный в каждую активную подсеть
+                var targets = new List<IPEndPoint> { new(IPAddress.Broadcast, DiscoveryPort) };
+                foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
                 {
-                    if (addr.Address.AddressFamily != AddressFamily.InterNetwork) continue;
-                    string ip = addr.Address.ToString();
-                    if (ip.StartsWith("10.94.")) havePhone = true;
-                    else if (ip.StartsWith("192.168.")) haveHome = true;
+                    if (ni.OperationalStatus != OperationalStatus.Up) continue;
+                    if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
+                    foreach (var addr in ni.GetIPProperties().UnicastAddresses)
+                    {
+                        if (addr.Address.AddressFamily != AddressFamily.InterNetwork) continue;
+                        var mask = addr.IPv4Mask;
+                        if (mask == null) continue;      // например, точка-точка без маски
+                        var ip = addr.Address.GetAddressBytes();
+                        var m = mask.GetAddressBytes();
+                        var bc = new byte[4];
+                        for (int i = 0; i < 4; i++) bc[i] = (byte)(ip[i] | ~m[i]);
+                        targets.Add(new IPEndPoint(new IPAddress(bc), DiscoveryPort));
+                    }
                 }
+
+                var query = Encoding.ASCII.GetBytes(DiscoveryQuery);
+                foreach (var t in targets.Distinct())
+                {
+                    try { sock.SendTo(query, t); } catch { /* интерфейс не принимает broadcast */ }
+                }
+
+                var buf = new byte[64];
+                EndPoint from = new IPEndPoint(IPAddress.Any, 0);
+                int n;
+                try { n = sock.ReceiveFrom(buf, ref from); }
+                catch (SocketException) { return null; } // никто не ответил за timeoutMs
+
+                if (!Encoding.ASCII.GetString(buf, 0, n).StartsWith(DiscoveryAnswer)) return null;
+                return ((IPEndPoint)from).Address.ToString();
             }
-            // телефон важнее: если он есть, всегда он
-            return havePhone ? RelayPhone : RelayHome;
+            catch
+            {
+                return null;
+            }
         }
     }
 }

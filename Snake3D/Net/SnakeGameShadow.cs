@@ -36,6 +36,7 @@ namespace Snake3D.Net
         {
             public readonly List<Pnt> Prev = new(), Cur = new();
             public Pnt FPrev, FCur;
+            public Pnt UPrev, UCur;
             public int Rendered;
             public bool Shield, Boost;              // FIX HUD
             public int Health = 5, Score, Ammo;     // FIX HUD
@@ -48,8 +49,10 @@ namespace Snake3D.Net
         private int _projCountPrev = -1;
 
         // статичные списки
-        private int _crystals = -1, _mines = -1, _supers = -1,
-                    _shields = -1, _boosts = -1, _weapons = -1;
+        // FIX LIST: храним последние позиции — хост держит константный счёт
+        // (EnsureCrystals/EnsureMines), длина списка не меняется годами
+        private List<Pnt>? _crystals, _mines, _supers, _shields, _boosts, _weapons;
+
         private bool _labBuilt;
         private int _labRingsPrev = -1;
 
@@ -145,6 +148,7 @@ namespace Snake3D.Net
                 bool alive = r.GetByte() == 1;
                 var segs = ReadBody(r);
                 var f = ReadVec(r);
+                var u = ReadVec(r);
                 byte bShield = r.GetByte(); byte bBoost = r.GetByte();
                 int bHealth = r.GetInt(); int bScore = r.GetInt();
                 int bAmmo = r.GetInt();   // FIX HUD
@@ -158,6 +162,7 @@ namespace Snake3D.Net
                         for (int k = 0; k < dead.Rendered; k++) _p.RemoveSegment(baseSlot + k);
                         _bots.Remove(id);
                     }
+                    _p.PlaceBotShip(id, 0, -10000.0, 0, 0, 1, 0, 0, 0, 1);
                     continue;
                 }
 
@@ -167,6 +172,7 @@ namespace Snake3D.Net
                 b.Prev.Clear(); b.Prev.AddRange(b.Cur);
                 b.Cur.Clear(); b.Cur.AddRange(segs);
                 b.FPrev = b.FCur; b.FCur = f;
+                b.UPrev = b.UCur; b.UCur = u;
             }
 
             // FIX HUD: прокидываем данные своего места
@@ -175,11 +181,15 @@ namespace Snake3D.Net
                 MyDead = false;
                 MyScore = me.Score; MyHealth = me.Health;
                 MyShield = me.Shield; MyBoost = me.Boost; MyAmmo = me.Ammo;
+
+                // FIX DIAG: рост хвоста — длина из снапшота против отрисованных сегментов
+                System.Diagnostics.Trace.WriteLine(
+                    $"[GROW] тик={tick} мой бот: длина={me.Cur.Count} отрисовано={me.Rendered}");
             }
 
             // ── еда и объекты: статичные списки, ставим сразу ──
             ApplyList(r, _p.ClearCrystals,
-                (i, q) => _p.AddCrystalAt(i, q.X, q.Y, q.Z, _t.CrystalRadius), ref _crystals);
+     (i, q) => _p.AddCrystalAt(i, q.X, q.Y, q.Z, _t.CrystalRadius), ref _crystals);
             ApplyList(r, _p.ClearMines,
                 (i, q) => _p.AddMineAt(i, q.X, q.Y, q.Z, _t.SegmentRadius), ref _mines);
             ApplyList(r, _p.ClearSuperCrystals,
@@ -268,6 +278,7 @@ namespace Snake3D.Net
                 {
                     kv.Value.Prev.AddRange(kv.Value.Cur);
                     kv.Value.FPrev = kv.Value.FCur;
+                    kv.Value.UPrev = kv.Value.UCur;
                 }
                 _firstSnapDone = true;
             }
@@ -359,8 +370,10 @@ namespace Snake3D.Net
                 {
                     var head = Lerp(b.Prev.Count > 0 ? b.Prev[0] : b.Cur[0], b.Cur[0], alpha);
                     var bf = Norm(Lerp(b.FPrev, b.FCur, alpha));
-                    var up = DeriveUp(bf);
-                    _p.PlaceBotShip(kv.Key, head.X, head.Y, head.Z, bf.X, bf.Y, bf.Z, up.X, up.Y, up.Z);
+                    var bu = Norm(Lerp(b.UPrev, b.UCur, alpha));
+                    double dUp = bu.X * bf.X + bu.Y * bf.Y + bu.Z * bf.Z;
+                    bu = Norm(new Pnt(bu.X - bf.X * dUp, bu.Y - bf.Y * dUp, bu.Z - bf.Z * dUp));
+                    _p.PlaceBotShip(kv.Key, head.X, head.Y, head.Z, bf.X, bf.Y, bf.Z, bu.X, bu.Y, bu.Z);
                 }
             }
 
@@ -377,9 +390,11 @@ namespace Snake3D.Net
             {
                 var head = Lerp(own.Prev.Count > 0 ? own.Prev[0] : own.Cur[0], own.Cur[0], alpha);
                 var of = Norm(Lerp(own.FPrev, own.FCur, alpha));
-                var ou = DeriveUp(of);
-                _p.SetOrientation(of.X, of.Y, of.Z, ou.X, ou.Y, ou.Z);
+                var ou = Norm(Lerp(own.UPrev, own.UCur, alpha));
+                double dUp = ou.X * of.X + ou.Y * of.Y + ou.Z * of.Z;
+                ou = Norm(new Pnt(ou.X - of.X * dUp, ou.Y - of.Y * dUp, ou.Z - of.Z * dUp));
                 _p.FollowHead(OwnHeadSlot, snap: !_camSnapped);
+                _p.SetOrientation(of.X, of.Y, of.Z, ou.X, ou.Y, ou.Z);
                 _camSnapped = true;
             }
 
@@ -411,12 +426,29 @@ namespace Snake3D.Net
             return l > 1e-9 ? new Pnt(v.X / l, v.Y / l, v.Z / l) : v;
         }
 
-        private void ApplyList(NetDataReader r, Action clear, Action<int, Pnt> add, ref int last)
+        private void ApplyList(NetDataReader r, Action clear, Action<int, Pnt> add, ref List<Pnt>? prev)
         {
             int n = r.GetInt();
             var pts = new List<Pnt>(n);
             for (int i = 0; i < n; i++) pts.Add(ReadPoint(r));
-            if (n != last) { clear(); for (int i = 0; i < n; i++) add(i, pts[i]); last = n; }
+
+            bool same = prev != null && prev.Count == n;
+            if (same)
+            {
+                for (int i = 0; i < n; i++)
+                {
+                    var a = prev![i];
+                    var b = pts[i];
+                    if (a.X != b.X || a.Y != b.Y || a.Z != b.Z) { same = false; break; }
+                }
+            }
+
+            if (!same)
+            {
+                clear();
+                for (int i = 0; i < n; i++) add(i, pts[i]);
+                prev = pts;
+            }
         }
 
         private List<Pnt> ReadBody(NetDataReader r)

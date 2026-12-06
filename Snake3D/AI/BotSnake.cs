@@ -30,6 +30,7 @@ namespace Snake3D
 
         public List<Point3D> Segments { get; } = new();
         public Vector3D Forward = new(0, 1, 0);
+        public Vector3D Up = new(0, 0, 1);
 
         // Сетевой ввод гостя: 0=нет, 1=лево, 2=право, 3=вверх, 4=вниз.
         // Съедается в начале Tick — до следующего поворота мозг действует как обычно
@@ -107,6 +108,7 @@ namespace Snake3D
             for (int i = 0; i < _baseLength; i++)
                 Segments.Add(head + forward * (-_step * i));
             Forward = forward;
+            Up = Math.Abs(forward.Y) < 0.9 ? new Vector3D(0, 0, 1) : new Vector3D(1, 0, 0);
 
             Prev.Clear(); Next.Clear();
             foreach (var s in Segments) { Prev.Add(s); Next.Add(s); }
@@ -209,38 +211,60 @@ namespace Snake3D
             // Мозг перезаписывает Forward каждый тик — поэтому полностью в стороне
             if (NetControlled)
             {
+                Vector3D upRef = Math.Abs(Forward.Z) > 0.999 ? new Vector3D(0, 1, 0) : new Vector3D(0, 0, 1);
+
+                // Тап 90°: оси ЛОКАЛЬНЫЕ. Прежняя версия через Asin(|cross|) врала
+                // на доворотах больше 90° — накопительный крен («бочка»)
                 if (NetTurn != 0)
                 {
-                    Vector3D upRef = Math.Abs(Forward.Z) > 0.999 ? new Vector3D(0, 1, 0) : new Vector3D(0, 0, 1);
                     switch (NetTurn)
                     {
-                        case 1: Forward = Vector3D.CrossProduct(upRef, Forward).Normalized(); break;
-                        case 2: Forward = Vector3D.CrossProduct(Forward, upRef).Normalized(); break;
-                        case 3: Forward = upRef; break;
-                        case 4: Forward = upRef * -1.0; break;
+                        case 1: Forward = Vector3D.CrossProduct(Up, Forward).Normalized(); break; // влево
+                        case 2: Forward = Vector3D.CrossProduct(Forward, Up).Normalized(); break; // вправо
+                        case 3: Forward = Up.Normalized(); break;
+                        case 4: Forward = Up.Normalized() * -1.0; break;
                     }
                     NetTurn = 0;
                 }
 
-                // Плавный поворот: скорости в рад/сек, умножаем на длительность тика
+                // Плавный поворот: рысканье вокруг СОБСТВЕННОГО Up.
+                // Мировая ось Z инвертировала руление при смене направления по Z
                 double dt = game.LogicInterval;
-                if (NetYawRate != 0 || NetPitchRate != 0)
+                if (NetYawRate != 0)
+                    Forward = RotateAround(Forward, Up, NetYawRate * dt);
+                if (NetPitchRate != 0)
                 {
-                    Vector3D upRef = Math.Abs(Forward.Z) > 0.999 ? new Vector3D(0, 1, 0) : new Vector3D(0, 0, 1);
-                    if (NetYawRate != 0)
-                        Forward = RotateAround(Forward, upRef, NetYawRate * dt);
-                    if (NetPitchRate != 0)
+                    Vector3D right = Vector3D.CrossProduct(Forward, Up).Normalized();
+                    if (right.Length > 1e-9)
                     {
-                        Vector3D right = Vector3D.CrossProduct(Forward, upRef).Normalized();
-                        if (right.Length > 1e-9)
-                            Forward = RotateAround(Forward, right, NetPitchRate * dt);
+                        Up = RotateAround(Up, right, NetPitchRate * dt);
+                        Forward = RotateAround(Forward, right, NetPitchRate * dt);
                     }
-                    Forward = Forward.Normalized();
+                }
+                Forward = Forward.Normalized();
+                double dUpF = Vector3D.DotProduct(Up, Forward);
+                Up = (Up - Forward * dUpF).Normalized();
+
+                // Вырождение: Up коллинеарен Forward (полёт строго вертикально).
+                // Нулевой Up = мёртвое рысканье и падение gp_Dir в прокси — пересобираем
+                if (Up.Length < 1e-6)
+                {
+                    Vector3D axisRef = Math.Abs(Forward.Z) > 0.9 ? new Vector3D(0, 1, 0) : new Vector3D(0, 0, 1);
+                    double dRef = Vector3D.DotProduct(axisRef, Forward);
+                    Up = (axisRef - Forward * dRef).Normalized();
                 }
             }
             else
             {
                 Forward = _brain.Decide(this, game).Normalized();
+                double dUpF = Vector3D.DotProduct(Up, Forward);
+                Up = (Up - Forward * dUpF).Normalized();
+                if (Up.Length < 1e-6)
+                {
+                    Vector3D axisRef = Math.Abs(Forward.Z) > 0.9 ? new Vector3D(0, 1, 0) : new Vector3D(0, 0, 1);
+                    double dRef = Vector3D.DotProduct(axisRef, Forward);
+                    Up = (axisRef - Forward * dRef).Normalized();
+                }
 
                 if (NetTurn != 0)
                 {
@@ -473,8 +497,7 @@ namespace Snake3D
                     // Голова = корабль. Ориентацию не интерполируем (доводим
                     // Forward тиками), позиция — lerp, как у сегментов.
                     Forward = Forward.Normalized();
-                    Vector3D helper = Math.Abs(Forward.Y) < 0.9 ? new Vector3D(0, 1, 0) : new Vector3D(1, 0, 0);
-                    Vector3D up = (helper - Forward * Vector3D.DotProduct(Forward, helper)).Normalized();
+                    Vector3D up = Up.Normalized();
                     _proxy.PlaceBotShip(Id, x, y, z,
                         Forward.X, Forward.Y, Forward.Z, up.X, up.Y, up.Z);
                 }

@@ -428,6 +428,10 @@ namespace Snake3D
         public IReadOnlyList<Point3D> PlayerSegments => _segments;
         private string _playerName = "Игрок";
 
+        // После победы: следующая миссия или финал кампании.
+        // Вызывается из обработчика закрытия баннера победы
+        public bool CampaignDone { get; private set; }
+
         // ═══════════════════════════════════════════════════════════════════
         // БЛОК 4. ЖИЗНЕННЫЙ ЦИКЛ: конструктор, старт, пауза, опции, Reset
         // ═══════════════════════════════════════════════════════════════════
@@ -928,11 +932,12 @@ namespace Snake3D
         {
             if (GameConfig.Mission.Level >= GameConfig.Mission.MaxLevel)
             {
+                CampaignDone = true;
                 // Финальный экран или меню
                 ShowFinalScreen();
                 return;
             }
-            StartMission(GameConfig.Mission.Level + 1);
+            StartMission(GameConfig.Mission.Level + 1, Score, autoStart: true);
         }
 
         private void ShowFinalScreen()

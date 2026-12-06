@@ -30,6 +30,7 @@ namespace Snake3D.Net
                 w.Put((byte)(b.IsAlive ? 1 : 0));
                 WriteBody(w, b.Segments);
                 PutVec(w, b.Forward);
+                PutVec(w, b.Up);
                 w.Put((byte)(b.ShieldActive ? 1 : 0));
                 w.Put((byte)(b.BoostActive ? 1 : 0));
                 w.Put((int)b.Health);

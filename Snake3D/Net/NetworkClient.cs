@@ -18,6 +18,7 @@ namespace Snake3D.Net
         // FIX SHIP: конфигурация кораблей по местам: хост → всем.
         // Пакет: byte count, затем пары (byte seat, byte shipIndex)
         public const byte SHIPCFG = 21;
+        public const byte OPTS = 22;   // настройки игры хоста → гостям
     }
 
     // Коды действий в пакете INPUT
@@ -50,6 +51,19 @@ namespace Snake3D.Net
         private readonly Dictionary<int, byte> _shipBySeat = new();
 
         private readonly Dispatcher _ui = Dispatcher.CurrentDispatcher;
+        // FIX NET-BIG: сборщик чанков живёт здесь — кормим его до события,
+        // гостю наружу уходит только ЦЕЛЫЙ снапшот
+        private readonly SnapshotAssembler _assembler = new();
+
+        // OPTS: кэш последнего пакета настроек — если гость ещё не подписался
+        // на OptionsReceived, пакет не теряется, а ждёт первого читателя
+        private byte[]? _lastOptionsBytes;
+        public NetDataReader? TakeCachedOptions()
+        {
+            var b = _lastOptionsBytes;
+            _lastOptionsBytes = null;
+            return b != null ? new NetDataReader(b) : null;
+        }
 
         public bool IsAlive => !_disposed;
 
@@ -62,6 +76,8 @@ namespace Snake3D.Net
         public event Action? RoomClosed;
         public event Action<NetDataReader>? SnapshotReceived;   // гость
         public event Action<int, byte>? InputReceived;          // хост: (seat, код)
+        // OPTS: настройки игры хоста(сырой reader — парсит SnakeView)
+        public event Action<NetDataReader>? OptionsReceived;
 
         // FIX SHIP: хост раздал корабли: место → индекс из кастомайзера
         public event Action<Dictionary<int, int>>? ShipConfigReceived;
@@ -168,7 +184,7 @@ namespace Snake3D.Net
 
             // FIX SHIP: печатаем только редкие теги — SNAPSHOT идёт 15/с и
             // INPUT сыплется на каждое нажатие, они забивали Output
-            if (tag != NetTags.SNAPSHOT && tag != NetTags.INPUT)
+            if (tag != NetTags.SNAPSHOT && tag != NetTags.INPUT && tag != SnapshotChunker.Tag)
                 System.Diagnostics.Trace.WriteLine($"[Net] гостю: tag={tag}");
 
             switch (tag)
@@ -240,6 +256,25 @@ namespace Snake3D.Net
                     }
                     break;
 
+                case SnapshotChunker.Tag:   // 0x20: чанк длинного снапшота
+                    if (NetSession.Role == NetRole.Guest)
+                    {
+                        var full = _assembler.Feed(r);
+                        if (full != null)
+                        {
+                            // FIX: Split резал CopyData() вместе с тегом SNAPSHOT, поэтому
+                            // собранный буфер начинается с тега. Быстрый путь отдаёт Apply
+                            // данные ПОСЛЕ тега (OnPacket его уже съел). Приводим чанковый
+                            // путь к тому же виду
+                            var rr = new NetDataReader(full);
+                            if (rr.GetByte() == NetTags.SNAPSHOT)
+                                SnapshotReceived?.Invoke(rr);
+                            else
+                                SnapshotReceived?.Invoke(new NetDataReader(full));   // тег не в начале — как есть
+                        }
+                    }
+                    break;
+
                 case NetTags.INPUT:
                     if (NetSession.Role == NetRole.Host)
                         InputReceived?.Invoke(r.GetByte(), r.GetByte());
@@ -257,6 +292,10 @@ namespace Snake3D.Net
                         ShipConfigReceived?.Invoke(ships);
                         break;
                     }
+
+                case NetTags.OPTS:
+                    OptionsReceived?.Invoke(r);
+                    break;
             }
         }
 
