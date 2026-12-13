@@ -1,11 +1,18 @@
-﻿using System;
+﻿using Snake3D.Net;
+using System;
+using System.Collections.Generic;
+using System.Linq;
 using System.Windows;
-using Snake3D.Net;
+using System.Windows.Controls;
 
 namespace Snake3D
 {
     public partial class NetLobbyWindow : Window
     {
+        // Хост: место → имя. Истина о составе комнаты живёт здесь,
+        // экран каждый раз пересобирается целиком — ничего не теряется
+        private readonly Dictionary<int, string> _guests = new();
+
         public NetLobbyWindow()
         {
             InitializeComponent();
@@ -30,10 +37,6 @@ namespace Snake3D
                 StatusText.Text = "хост ушёл, комната закрыта";
                 BtnGo.IsEnabled = false;
             };
-            c.GuestJoined += name =>
-            {
-                StatusText.Text += $"\nхост: подключился {name}";
-            };
             c.RoomCreated += () =>
             {
                 CodeDisplay.Text = NetSession.RoomCode;
@@ -47,10 +50,30 @@ namespace Snake3D
                 BtnGo.IsEnabled = true;
             };
 
+            // Хост: новый гость — полная пересборка списка по местам.
+            // Лента «подключился…» ушла: она обрезалась и врала о составе
+            c.GuestAdded += (seat, name) =>
+            {
+                if (!_guests.ContainsKey(seat)) _guests[seat] = name;
+                RebuildRoster();
+            };
+
             NetSession.Client = c;
             c.Start();
             StatusText.Text = $"релей: {NetSession.RelayHost}:{NetSession.RelayPort}…";
             return c;
+        }
+
+        private void RebuildRoster()
+        {
+            var sb = new System.Text.StringBuilder("гости:\n");
+            foreach (var kv in _guests.OrderBy(k => k.Key))
+                sb.Append($"  место {kv.Key}: ").AppendLine(kv.Value);
+            StatusText.Text = sb.ToString();
+
+            // новый гость — прокручиваем к последней строке, иначе он «за кадром»
+            if (StatusText.Parent is ScrollViewer sv)
+                sv.ScrollToEnd();
         }
 
         private void BtnCreate_Click(object sender, RoutedEventArgs e)
@@ -75,7 +98,7 @@ namespace Snake3D
             // 2. Создаём окно игры
             var gameWindow = new SnakeView(NetSession.Role == NetRole.Guest);
 
-            // 3. Закрываем лобби (опционально — можно оставить как модальное)
+            // 3. Закрываем лобби
             this.Close();
 
             // 4. Показываем игру

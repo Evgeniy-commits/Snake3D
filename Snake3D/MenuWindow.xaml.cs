@@ -24,6 +24,11 @@ namespace Snake3D
                          GameDifficulty.Normal;
             Options.BotCount = (int)OptBots.Value;
             Options.TurnStep = OptTurn.Value;
+
+            // Миссия без имени = закрыли меню до выбора игрока:
+            // отдаём охоту, иначе игра стартует миссию, чей прогресс не сохранится никогда
+            if (Options.Mode == GameMode.Mission && string.IsNullOrWhiteSpace(Options.MissionName))
+                Options.Mode = GameMode.FreeHunt;
         }
 
         // Опции читаются из контролов только в момент «Начать» —
@@ -214,15 +219,7 @@ namespace Snake3D
             // Панель разворачивается на месте; повторный клик — свернуть
             PanelMission.Visibility = PanelMission.Visibility == Visibility.Visible
                     ? Visibility.Collapsed : Visibility.Visible;
-            PanelMissionName.Visibility = Visibility.Collapsed;   // имя спрятано до запроса
-            Options.Mode = GameMode.Mission;
-
-            //CollectOptions();
-            //Options.Mode = GameMode.Mission;
-            //Audio.Service.StartMusic();
-            //Audio.Service.PlaySfx("start");
-            //_allowClose = true;
-            //DialogResult = true;
+            PanelMissionName.Visibility = Visibility.Collapsed;   // имя спрятано до запроса           
         }
 
         private void BtnMissionNew_Click(object sender, RoutedEventArgs e)
@@ -239,7 +236,11 @@ namespace Snake3D
         private void BtnMissionStart_Click(object sender, RoutedEventArgs e)
         {
             string name = MissionNameBox.Text.Trim();
-            if (name.Length == 0) return;   // без имени не стартуем
+            if (name.Length == 0)
+            {
+                MissionNameBox.Focus();
+                return;
+            }
 
             Options.MissionIsResume = false;
             Options.MissionName = name;
@@ -264,6 +265,7 @@ namespace Snake3D
         }
         private void CloseMissionToGame()
         {
+            Options.Mode = GameMode.Mission;
             Audio.Service.StartMusic();
             Audio.Service.PlaySfx("start");
             _allowClose = true;

@@ -97,6 +97,11 @@ namespace Snake3D
 
         private GameOptions? _hostOptions;
 
+        // FIX FREEZE: логический тик хоста живёт на таймере диспетчера, а не в
+        // рендер-цикле: рендер WPF останавливается при свёрнутом окне, и хост
+        // замирал — гость фиксировал 13–17 с тишины, затем релей рвал комнату
+        private DispatcherTimer? _logicTimer;
+
         public SnakeView(bool netGuest = false)
         {
             _netGuest = netGuest;
@@ -212,6 +217,10 @@ namespace Snake3D
 
         private void SnakeView_Deactivated(object? sender, EventArgs e)
         {
+            // FIX FREEZE: хост не паузится при потере фокуса — свёрнутое окно
+            // не должно останавливать рассылку снапшотов гостю
+            if (NetSession.Role == NetRole.Host) return;
+
             if (_game is { IsRunning: true } && !_game.IsPaused)
             {
                 _game.TogglePause();
@@ -379,7 +388,7 @@ namespace Snake3D
                     _finished = true;                 // чтобы Space сделал рестарт, а не Start()
                     _won = false;                     // смерть не победа
                     SaveRun();                        // рекорд пишется при любом исходе
-                    SaveMissionProgress(won: true);
+                    SaveMissionProgress(won: false);
                     Audio.Service.StopFlight();
                     Audio.Service.StopMusic();          // Stop, не Pause — чтобы следующий старт дал новую музыку
                     Audio.Service.PlaySfx("gameover");
@@ -396,7 +405,9 @@ namespace Snake3D
                 Audio.Service.StopMusic();
                 Audio.Service.PlaySfx("victory");
                 var t = TimeSpan.FromSeconds(_game!.PlayTime);
-                StatusText.Text = $"Миссия выполнена! Очки: {_game.Score}  Время: {t.Minutes:00}:{t.Seconds:00}  SPACE — заново · Esc — меню";
+                bool isFinal = GameConfig.Mission.Level >= GameConfig.Mission.MaxLevel;
+                StatusText.Text = $"Миссия выполнена! Очки: {_game.Score} Время: {t.Minutes:00}:{t.Seconds:00} " +
+                                  $"SPACE — {(isFinal ? "новая кампания" : "следующая миссия")} · Esc — меню";
 
                 _viewport.Proxy!.SetBackgroundColor(5, 5, 10);
             });
@@ -465,6 +476,12 @@ namespace Snake3D
             //_lastFrameTime = DateTime.UtcNow;
             CompositionTarget.Rendering += OnFrame;
 
+            // FIX FREEZE: тики и рассылка снапшотов — по таймеру диспетчера,
+            // работает и при свёрнутом окне хоста
+            _logicTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(30) };
+            _logicTimer.Tick += LogicTick;
+            _logicTimer.Start();
+
             // 8. HUD-оверлей
             _hud = new HudOverlay();
             _hud.Owner = this;
@@ -473,6 +490,73 @@ namespace Snake3D
             LocationChanged += (s, e) => UpdateHudPlacement();
             SizeChanged += (s, e) => UpdateHudPlacement();
             Closed += (s, ev) => { _hud?.Close(); _hud = null; };
+        }
+
+        // FIX FREEZE: логический тик хоста — не зависит от рендер-цикла.
+        // Frame разбирает dt на фиксированные тики (20 Гц) внутри,
+        // рассылка уходит на каждом помеченном тике — как раньше
+        private void LogicTick(object? sender, EventArgs e)
+        {
+            if (_game == null) return;
+
+            var now = _frameClock.Elapsed;
+            double dt = (now - _lastElapsed).TotalSeconds;
+            _lastElapsed = now;
+
+            // ограничитель: после сна системы не даём гигантский скачок
+            if (dt > 0.5) dt = 0.5;
+
+            _game.Frame(dt);
+
+            // ── NET ── рассылка состояния — ровно один снапшот на логический тик
+            if (NetSession.Role != NetRole.Host || NetSession.Client == null || !_game.SnapshotReady)
+                return;
+
+            _game.SnapshotReady = false;
+            _snapTick = _game.LogicTick;
+
+            var w = new LiteNetLib.Utils.NetDataWriter();
+            NetSnapshot.Write(w, _game, _snapTick);
+            byte[] snapshotBytes = w.CopyData();
+
+            // FIX NET-BIG: снапшот — НЕ надёжный пакет (ReliableOrdered тормозит
+            // очередь на ретрансмиссиях — это был рывок). Но Unreliable не дробит
+            // пакеты больше ~1023 байт и бросает TooBigPacketException. Отсюда:
+            // короткий снапшот уходит как раньше, длинный — чанками
+            try
+            {
+                if (snapshotBytes.Length <= 1000)
+                {
+                    // быстрый путь: без изменений
+                    NetSession.Client.Broadcast(w, DeliveryMethod.Unreliable);
+                }
+                else
+                {
+                    foreach (var chunk in SnapshotChunker.Split(_snapTick, snapshotBytes))
+                    {
+                        var cw = new LiteNetLib.Utils.NetDataWriter();
+                        cw.Put(chunk);
+                        NetSession.Client.Broadcast(cw, DeliveryMethod.Unreliable);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Trace.WriteLine($"[Net→] send failed: {ex.GetType().Name}: {ex.Message}");
+            }
+
+            System.Diagnostics.Trace.WriteLine($"[Net→] снапшот {_snapTick}, байт={snapshotBytes.Length}" +
+                (snapshotBytes.Length > 900 ? $" → чанков {SnapshotChunker.Split(_snapTick, snapshotBytes).Count}" : ""));
+
+            // FIX DIAG: потери и RTT по статистике LiteNetLib — раз в 30 тиков
+            if (_snapTick % 30 == 0)
+            {
+                var st = NetSession.Client?.RawManager?.Statistics;
+                if (st != null)
+                    System.Diagnostics.Trace.WriteLine(
+                        $"[Net→] loss={st.PacketLossPercent:F1}% " +
+                        $"послано={st.PacketsSent} потеряно={st.PacketLoss}");
+            }
         }
 
         private void SetupNetHostScene()
@@ -529,25 +613,18 @@ namespace Snake3D
             if (_game == null || _game.Mode != GameMode.Mission) return;
             if (string.IsNullOrWhiteSpace(_missionName)) return;   // Save() сам молчит на пустом имени
 
-            int savedLevel;
-            if (!won)
+            if (won && GameConfig.Mission.Level >= GameConfig.Mission.MaxLevel)
             {
-                // смерть — резюм на том же уровне
-                savedLevel = GameConfig.Mission.Level;
+                _campaignDone = true;
+                // resetLevel: Math.Max не даст записать 1 поверх MaxLevel
+                MissionSaveStore.Save(_missionName, 1, _game.Score, resetLevel: true);
+                return;
             }
-            else
-            {
-                // победил последний уровень — кампания закрыта, резюм начнёт заново
-                if (GameConfig.Mission.Level >= GameConfig.Mission.MaxLevel)
-                {
-                    _campaignDone = true;          // теперь Space = новая кампания
-                    savedLevel = 1;
-                }
-                else
-                {
-                    savedLevel = Math.Min(GameConfig.Mission.Level + 1, GameConfig.Mission.MaxLevel);
-                }
-            }
+
+            int savedLevel = won
+                ? Math.Min(GameConfig.Mission.Level + 1, GameConfig.Mission.MaxLevel)
+                : GameConfig.Mission.Level;
+
 
             MissionSaveStore.Save(_missionName, savedLevel, _game.Score);
             System.Diagnostics.Trace.WriteLine(
@@ -896,7 +973,7 @@ namespace Snake3D
             _onFrameWatch.Restart();
 
             // ── NET ── гость: кадр рисует тень, локальной логики нет
-            if (_netGuest || NetSession.Role == NetRole.Guest)
+            if (_netGuest || NetSession.Role == NetRole.Guest || _shadow != null)
             {
                 // FIX: TickRender обязан идти каждый кадр и у гостя —
                 // Apply только кладёт данные в буферы, вся расстановка
@@ -927,6 +1004,58 @@ namespace Snake3D
                     else
                         StatusText.Text = "Сеть: игра идёт";
 
+                    // FIX CROSSHAIR: перекрестье оверлея — только в кабине, с зарядами, живым
+                    bool cockpitNow = _viewport?.Proxy != null && _viewport.Proxy.IsCockpitView();
+                    _hud?.ShowCrosshair(cockpitNow && !_shadow.MyDead);
+
+                    // FIX CROSSHAIR: прицел гостя — как у хоста: кабина + заряды + жив
+                    double ax = 0, ay = 0, az = 0;
+                    bool wantCross = cockpitNow && _shadow.MyAmmo > 0 && !_shadow.MyDead
+                                     && _shadow.TryGetAimPoint(out ax, out ay, out az);
+                    if (wantCross && !_crosshairOn)
+                    {
+                        _crosshairOn = true;
+                        _viewport!.Proxy!.SetCrosshair(true, ax, ay, az,
+                            GameConfig.Weapon.ProjectileRadius * 2.5);
+                    }
+                    else if (wantCross)
+                    {
+                        _viewport!.Proxy!.MoveCrosshair(ax, ay, az);
+                    }
+                    else if (_crosshairOn)
+                    {
+                        _crosshairOn = false;
+                        _viewport?.Proxy?.SetCrosshair(false, 0, 0, 0, 1.0);
+                    }
+
+                    // FIX ATTACK: подсветка направления атаки. Геометрия — как у хоста:
+                    // точка выстрела проецируется на экран, 0° — верх, по часовой.
+                    // Стрелок за камерой — дуга снизу
+                    if (_shadow.MyUnderAttack)
+                    {
+                        _shadow.MyUnderAttack = false;
+                        if (_viewport?.Proxy != null)
+                        {
+                            double w = ViewportHost.ActualWidth;
+                            double h = ViewportHost.ActualHeight;
+                            double cx = w / 2, cy = h / 2;
+                            int sx = 0, sy = 0; bool inFront = false;
+                            bool ok = _viewport.Proxy.ProjectToScreen(
+                                _shadow.AttackFromX, _shadow.AttackFromY, _shadow.AttackFromZ,
+                                ref sx, ref sy, ref inFront);
+                            if (ok && inFront)
+                            {
+                                double syTop = h - sy;
+                                double angle = Math.Atan2(sx - cx, cy - syTop) * 180.0 / Math.PI;
+                                _hud?.ShowAttackFlash(angle, cx, cy);
+                            }
+                            else
+                            {
+                                _hud?.ShowAttackFlash(180.0, cx, cy);
+                            }
+                        }
+                    }
+
                     // дельта health → вспышки: упало — красная; восстановилось под щитом — синяя
                     int hp = _shadow.MyHealth;
                     if (hp < _lastNetHealth) { _hud?.ShowRedFlash(); }
@@ -947,59 +1076,11 @@ namespace Snake3D
 
             _game.SuppressCamera = CameraFree;   // рендер узнаёт режим камеры до кадра
 
-            var now = _frameClock.Elapsed;
-            double dt = (now - _lastElapsed).TotalSeconds;
-            _lastElapsed = now;
-
-            // ограничитель: после сна системы не даём гигантский скачок
-            if (dt > 0.5) dt = 0.5;
-
-            _game.Frame(dt);
-
-            // ── NET ── хост: рассылка состояния — ровно один снапшот на логический тик
-            // FIX: снапшот уходит только когда Update() его пометил, метится номером
-            // того самого тика: содержимое и метка совпадают всегда
-            if (NetSession.Role == NetRole.Host && NetSession.Client != null)
-            {
-                if (_game.SnapshotReady)
-                {
-                    _game.SnapshotReady = false;
-                    _snapTick = _game.LogicTick;
-
-                    var w = new LiteNetLib.Utils.NetDataWriter();
-                    NetSnapshot.Write(w, _game, _snapTick);
-                    byte[] snapshotBytes = w.CopyData();
-
-                    // FIX NET-BIG: снапшот — НЕ надёжный пакет (ReliableOrdered тормозит
-                    // очередь на ретрансмиссиях — это был рывок). Но Unreliable не дробит
-                    // пакеты больше ~1023 байт и бросает TooBigPacketException. Отсюда:
-                    // короткий снапшот уходит как раньше, длинный — чанками
-                    try
-                    {
-                        if (snapshotBytes.Length <= 1000)
-                        {
-                            // быстрый путь: без изменений
-                            NetSession.Client.Broadcast(w, DeliveryMethod.Unreliable);
-                        }
-                        else
-                        {
-                            foreach (var chunk in SnapshotChunker.Split(_snapTick, snapshotBytes))
-                            {
-                                var cw = new LiteNetLib.Utils.NetDataWriter();
-                                cw.Put(chunk);
-                                NetSession.Client.Broadcast(cw, DeliveryMethod.Unreliable);
-                            }
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        System.Diagnostics.Trace.WriteLine($"[Net→] send failed: {ex.GetType().Name}: {ex.Message}");
-                    }
-
-                    System.Diagnostics.Trace.WriteLine($"[Net→] снапшот {_snapTick}, байт={snapshotBytes.Length}" +
-                        (snapshotBytes.Length > 900 ? $" → чанков {SnapshotChunker.Split(_snapTick, snapshotBytes).Count}" : ""));
-                }
-            }
+            // FIX FREEZE: расчёт dt, _game.Frame(dt) и вся рассылка снапшотов
+            // (включая loss=-статистику) переехали в LogicTick (DispatcherTimer) —
+            // рендер-цикл WPF останавливается при свёрнутом окне, и хост замирал:
+            // гость фиксировал 13–17 с тишины, затем релей закрывал комнату.
+            // OnFrame теперь только рендер, прицел и HUD
 
             // Прицельное кольцо: точка мира, куда прилетит снаряд.
             // Кольцо видно только с зарядами — пустой ствол не рисует цель.
@@ -1230,6 +1311,11 @@ namespace Snake3D
         private void SnakeView_Unloaded(object sender, RoutedEventArgs e)
         {
             CompositionTarget.Rendering -= OnFrame;
+
+            // FIX FREEZE: таймер тиков останавливаем вместе с окном
+            _logicTimer?.Stop();
+            _logicTimer = null;
+
             // ── NET ── снятие подписок
             if (NetSession.Client != null)
             {
@@ -1505,6 +1591,8 @@ namespace Snake3D
             NetSession.Role = NetRole.None;
             NetSession.MySeat = -1;
             _netL = _netR = _netU = _netD = false;
+
+            _hud?.ShowCrosshair(false);   // FIX CROSSHAIR: перекрестье гасим до MessageBox
 
             Dispatcher.BeginInvoke(new Action(() =>
             {

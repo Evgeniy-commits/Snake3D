@@ -76,6 +76,10 @@ namespace Snake3D.Net
         public event Action? RoomClosed;
         public event Action<NetDataReader>? SnapshotReceived;   // гость
         public event Action<int, byte>? InputReceived;          // хост: (seat, код)
+        // Хост: новый гость занял место. (место, имя) — лобби строит по нему состав
+        public event Action<int, string>? GuestAdded;
+        // Хост: сколько мест занято — для статусных проверок, лобби его не ждёт
+        public event Action<int>? RosterChanged;
         // OPTS: настройки игры хоста(сырой reader — парсит SnakeView)
         public event Action<NetDataReader>? OptionsReceived;
 
@@ -87,9 +91,21 @@ namespace Snake3D.Net
         // FIX SHIP: сколько гостей в комнате (для сборки SHIPCFG на хосте)
         public int GuestCount => _seatByGuest.Count;
 
+        // FIX DIAG: доступ к менеджеру LiteNetLib — статистика потерь и RTT
+        // на хосте. Транспорт знает менеджер, наружу отдаём через приведение
+        public LiteNetLib.NetManager? RawManager =>
+            (_transport as LiteNetLibTransport)?.Manager;
+
         // FIX SHIP: корабль гостя по месту; 0 — дефолт, если HELLO был без байта
         public byte GuestShipIndex(int seat) =>
             _shipBySeat.TryGetValue(seat, out var s) ? s : (byte)0;
+
+        // FIX DIAG: сырые датаграммы в секунду — дискриминатор потерь.
+        // Ожидание ~45/с (15 снапшотов × 3 чанка). Если 45 — все датаграммы
+        // доезжают и проблема в порядке/сборщике; если ~30 — канал/релей
+        // режет треть, и лечим сжатием снапшота до одной датаграммы
+        private int _rawAcc;
+        private long _rawWinStart;
 
         public NetworkClient(string playerName)
         {
@@ -171,6 +187,16 @@ namespace Snake3D.Net
         private void OnPacket(byte[] data)
         {
             long nowMs = Environment.TickCount64;
+
+            // FIX DIAG: окно 1 с — сколько сырых датаграмм приходит
+            _rawAcc++;
+            if (_rawWinStart == 0) _rawWinStart = nowMs;
+            else if (nowMs - _rawWinStart >= 1000)
+            {
+                System.Diagnostics.Trace.WriteLine($"[NetRAW] пакетов/с={_rawAcc}");
+                _rawAcc = 0; _rawWinStart = nowMs;
+            }
+
             if (_lastRawMs != 0)
             {
                 long gap = nowMs - _lastRawMs;
@@ -223,16 +249,21 @@ namespace Snake3D.Net
                     // Старые гости без байта — дефолт 0
                     byte guestShip = r.AvailableBytes >= 1 ? r.GetByte() : (byte)0;
 
-                    GuestJoined?.Invoke(guestName);
-
                     if (NetSession.Role == NetRole.Host)
                     {
-                        if (!_seatByGuest.TryGetValue(guestName, out int gSeat))
+                        bool isNew = !_seatByGuest.TryGetValue(guestName, out int gSeat);
+                        if (isNew)
                         {
                             gSeat = _seatByGuest.Count + 1;
                             _seatByGuest[guestName] = gSeat;
+                            isNew = true;
                         }
-                        _shipBySeat[gSeat] = guestShip;   // FIX SHIP: запомнили
+
+                        // Новый гость не видел прошлых состояний списков —
+                        // сбрасываем кэш, следующий снапшот отдаст арену целиком
+                        if (isNew) NetSnapshot.ResetStaticCache();
+
+                        _shipBySeat[gSeat] = guestShip;
 
                         _w.Reset();
                         _w.Put(NetTags.WELCOME);
@@ -240,7 +271,15 @@ namespace Snake3D.Net
                         _w.Put(guestName);
                         _w.Put((byte)GameConfig.Ship.Selected);
                         _transport.Send(_w.CopyData(), reliable: true);
-                        System.Diagnostics.Trace.WriteLine($"[Net] WELCOME → {guestName}, место {gSeat}, корабль {guestShip}");
+                        System.Diagnostics.Trace.WriteLine(
+                            $"[Net] WELCOME → {guestName}, место {gSeat}, корабль {guestShip}");
+
+                        if (isNew)
+                        {
+                            GuestJoined?.Invoke(guestName);      // совместимость: старые подписчики
+                            GuestAdded?.Invoke(gSeat, guestName); // новое: лобби пересобирает состав
+                        }
+                        RosterChanged?.Invoke(_seatByGuest.Count);
                     }
                     break;
 

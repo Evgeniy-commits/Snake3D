@@ -26,7 +26,8 @@ namespace Snake3D
             // Максимум, на сколько бот может довернуть за один тик.
             // Считается из тех же констант, что у игрока, поэтому бот
             // физически не маневреннее человека.
-            double maxTurn = GameConfig.Bot.TurnDegPerSecond * DegToRad * game.LogicInterval;
+            double aggroTurn = game.Mode == GameMode.Mission ? GameConfig.Mission.BotAggression : 1.0;
+            double maxTurn = GameConfig.Bot.TurnDegPerSecond * DegToRad * game.LogicInterval * aggroTurn;
 
             // Локальный базис: up — любой перпендикуляр к forward (выбираем
             // «не параллельную» ось), right — перпендикуляр к обоим.
@@ -136,7 +137,30 @@ namespace Snake3D
             // Ранний выход v3.1: прямой курс свободен от тел, стен и смертельных мин — летим прямо.
             // БЫЛО: проверялись только тела, и бот на полном ходу влетал в стену,
             // потому что стены в early-exit вообще не участвовали
-            if (obstacles.Count == 0)
+
+            // Выживание: охота — всегда, гейт перехвата не нужен —
+            // бот ищет любой способ убить, а не только честную точку встречи
+            // Выживание: охота — всегда, гейт перехвата не нужен —
+            // бот ищет любой способ убить, а не только честную точку встречи
+            bool bloodthirst = GameConfig.Difficulty.Current == GameDifficulty.Survival;
+
+            bool huntActive = bloodthirst;
+            if (!huntActive &&
+                (game.Mode != GameMode.Mission || GameConfig.Mission.BotThreat >= 1))
+            {
+                double p1 = HuntPull(head, game.PlayerSegments, bot, game, out bool kcPlayer);
+                if (p1 > 0.0 && kcPlayer) huntActive = true;
+
+                if (!huntActive)
+                    foreach (var other in game.Bots)
+                    {
+                        if (other == null || !other.IsAlive || other == bot) continue;
+                        double p2 = HuntPull(head, other.Segments, bot, game, out bool kc);
+                        if (p2 > 0.0 && kc) { huntActive = true; break; }
+                    }
+            }
+
+            if (!huntActive && obstacles.Count == 0)
             {
                 bool needTurn = false;
                 foreach (var c in nearCrystals)
@@ -166,7 +190,7 @@ namespace Snake3D
                     double s = Evaluate(dir, head, bot.Step, GameConfig.Bot.LookaheadSteps,
                                          half, crashR, mineR, obstacles, nearMines,
                                          nearCrystals, pickups, straight, depotTarget,
-                                          game.Shields, game.Boosts, game, bot);
+                                          game.Shields, game.Boosts, game, bot, huntActive);
                     if (s > bestScore) { bestScore = s; best = dir; }
                 }
             }
@@ -182,7 +206,7 @@ namespace Snake3D
                 IReadOnlyList<Point3D> crystals, IReadOnlyList<Point3D> pickups,
                 bool isStraight, Point3D? depotTarget,
                 IReadOnlyList<Point3D> shieldList, IReadOnlyList<Point3D> boostList,
-                SnakeGame game, BotSnake bot)
+                SnakeGame game, BotSnake bot, bool hunting)
         {
             Point3D pos = head;
             Point3D safe = head;
@@ -192,11 +216,19 @@ namespace Snake3D
             double minePenalty = 0.0;               // штраф за мины на пути
             double crashR2 = crashR * crashR, mineR2 = mineR * mineR;
 
+            // Зона, внутри которой препятствие вообще может повлиять на шаг:
+            // сам радиус аварии с запасом на длину шага
+            double obsZoneR2 = (crashR + stepLen) * (crashR + stepLen);
+
             // Миссия: пассивные боты (угроза 0) не охотятся и не «подставляются».
             // Объявлена в начале метода, чтобы оба блока ниже — охота и агрессия —
             // видели флаг независимо друг от друга
             bool missionPassive = game.Mode == GameMode.Mission &&
                                   GameConfig.Mission.BotThreat == 0;
+
+            // Сложность меню: множитель всей агрессии бота.
+            // Easy 0.6, Normal 1.0, Hard 1.4, Survival 1.7
+            double diffMul = GameConfig.Difficulty.BotAggroMul;
 
             // ── Прогноз полёта: до первой блокировки ──
             for (int k = 1; k <= lookahead; k++)
@@ -213,8 +245,10 @@ namespace Snake3D
                 foreach (var o in obstacles)
                 {
                     double dx = pos.X - o.X, dy = pos.Y - o.Y, dz = pos.Z - o.Z;
-                    if (dx * dx + dy * dy + dz * dz < crashR2) { blocked = true; break; }
-                    if (--budget <= 0) break;
+                    double d2 = dx * dx + dy * dy + dz * dz;
+                    if (d2 >= obsZoneR2) continue;    // далеко — бюджет не трогаем
+                    if (--budget <= 0) break;         // зона обследована достаточно
+                    if (d2 < crashR2) { blocked = true; break; }
                 }
                 // Мины: не блокируют путь, а стоят очков. Исключение — бот,
                 // которому нечем платить: тогда мина для него смертельна
@@ -286,13 +320,12 @@ namespace Snake3D
                     // Агрессия миссии: множитель 1.0..3.0, растёт с уровнем (4+)
                     double aggro = GameConfig.Mission.BotAggression;
                     double hp = HuntPull(pos, game.PlayerSegments, bot, game);
-                    // С 6-й миссии игрок — приоритетная добыча: тяга вдвое сильнее
                     double playerBias = GameConfig.Mission.HuntPlayer ? 2.0 : 1.0;
-                    score += hp * 4000.0 * aggro * playerBias;
+                    score += hp * 4000.0 * aggro * diffMul * playerBias;
                     foreach (var other in game.Bots)
                     {
                         if (other == null || !other.IsAlive || other == bot) continue;
-                        score += HuntPull(pos, other.Segments, bot, game) * 4000.0 * aggro;
+                        score += HuntPull(pos, other.Segments, bot, game) * 4000.0 * aggro * diffMul;
                     }
                 }
             }
@@ -335,14 +368,46 @@ namespace Snake3D
             if (!depotTarget.HasValue && !missionPassive)
             {
                 double aggro = GameConfig.Mission.BotAggression;
-                double aggression = PathThreat(pos, game.Head, game.Forward, stepLen, lookahead) * aggro;
+                double aggression = PathThreat(pos, game.Head, game.Forward, stepLen, lookahead) * aggro * diffMul;
                 foreach (var other in game.Bots)
                 {
                     if (other == null || !other.IsAlive || other == bot) continue;
                     aggression = Math.Max(aggression,
-                        PathThreat(pos, other.Segments[0], other.Forward, stepLen, lookahead) * aggro);
+                        PathThreat(pos, other.Segments[0], other.Forward, stepLen, lookahead) * aggro * diffMul);
                 }
                 score += aggression;
+            }
+
+            // ── Охота с оружием: чем точнее нос на жертву, тем сильнее тяга ──
+            // Стреляет WantsFire — здесь бот только подводит нос в конус огня,
+            // если патроны есть и жертва в дальности выстрела
+            if (hunting && bot.Ammo > 0)
+            {
+                double fireRange = GameConfig.Bot.FireRange *
+                                   (game.Mode == GameMode.Mission ? GameConfig.Mission.BotAggression : 1.0);
+                Point3D? tgt = null;
+                double bestD = fireRange;
+
+                if (game.PlayerSegments.Count > 0)
+                {
+                    double d = Math.Sqrt(DistanceSq(head, game.PlayerSegments[0]));
+                    if (d < bestD) { bestD = d; tgt = game.PlayerSegments[0]; }
+                }
+                foreach (var other in game.Bots)
+                {
+                    if (other == null || !other.IsAlive || other == bot) continue;
+                    double d = Math.Sqrt(DistanceSq(head, other.Segments[0]));
+                    if (d < bestD) { bestD = d; tgt = other.Segments[0]; }
+                }
+
+                if (tgt != null)
+                {
+                    Vector3D to = new Vector3D(tgt.Value.X - head.X, tgt.Value.Y - head.Y,
+                                               tgt.Value.Z - head.Z).Normalized();
+                    double dot = Vector3D.DotProduct(dir, to);
+                    if (dot > 0.0)
+                        score += dot * dot * 2500.0 * diffMul;   // в лоб цели — максимум, вбок — на нет
+                }
             }
 
             // ── Лабиринтная тяга ──
@@ -372,7 +437,9 @@ namespace Snake3D
                 if (boostList.Count > 0)
                 {
                     double d = NearestDist(pos, boostList);
-                    score -= d * 50.0;
+                    // Охотнику буст дороже: крюк за ускорением окупается реальным укусом.
+                    // Неохотники видят буст как раньше — вес 50, никто его не игнорирует
+                    score -= d * (hunting ? 110.0 : 50.0);
                 }
 
                 var supers = game.SuperCrystals;
@@ -456,7 +523,9 @@ namespace Snake3D
 
             // Дальность огня растёт с агрессией миссии (миссия 4 — база,
             // дальше +25% за уровень до потолка агрессии 3.0)
-            double fireRange = GameConfig.Bot.FireRange * GameConfig.Mission.BotAggression;
+            double aggr = (game.Mode == GameMode.Mission ? GameConfig.Mission.BotAggression : 1.0)
+                          * GameConfig.Difficulty.BotAggroMul;
+            double fireRange = GameConfig.Bot.FireRange * aggr;
 
             double dx = pH.X - head.X, dy = pH.Y - head.Y, dz = pH.Z - head.Z;
             dist = Math.Sqrt(dx * dx + dy * dy + dz * dz);
@@ -530,51 +599,103 @@ namespace Snake3D
             Vector3D dir = new Vector3D(target.X - head.X, target.Y - head.Y, target.Z - head.Z).Normalized();
             if (Vector3D.DotProduct(bot.Forward, dir) < GameConfig.Bot.AimConeDot) return false;
 
-            aimDir = AddAimError(dir, dist);
+            aimDir = AddAimError(dir, dist, aggr);
             return true;
         }
 
         // Охотничья тяга: укус вблизи + погоня издали. Радиус погони —
         // вся арена: хвост должен быть виден охотнику отовсюду.
+        //private double HuntPull(Point3D pos, IReadOnlyList<Point3D> victimSegs, BotSnake bot, SnakeGame game)
+        //{
+        //    // Минимальная добыча — 6 сегментов: у жертвы короче нечего
+        //    // отнять (MinKeepSegments = 5). Было MinKeepSegments — при 5
+        //    // охота стояла мёртво
+        //    if (victimSegs.Count < 6) return 0;
+
+        //    Point3D tip = victimSegs[victimSegs.Count - 1];
+        //    double d = Math.Sqrt(DistanceSq(pos, tip));      // ← d объявлена ДО первого использования
+
+        //    double advantage = 1.0 + (bot.Segments.Count - victimSegs.Count) / 20.0;
+        //    if (advantage < 0.4) advantage = 0.4;
+        //    if (victimSegs.Count > 40) advantage += 0.3;   // длинный хвост — приманка
+
+        //    // Близко: тяга к укусу
+        //    double biteRange = bot.Step * (GameConfig.Bot.LookaheadSteps + 10);
+        //    if (d < biteRange)
+        //        return (1.0 - d / biteRange) * advantage;
+
+        //    // Погоня: радиус — вся арена. Было 0.5 × арена —
+        //    // хвост за серединой поля бот «не видел»
+        //    double chaseRange = game.ArenaSize;
+        //    if (d >= chaseRange) return 0;
+
+        //    //if (_huntLog++ % 40 == 0)
+        //    //    System.Diagnostics.Trace.WriteLine(
+        //    //        $"[Hunt] бот {bot.Id} дистанция до хвоста={d:F0} тяга={0.30 * advantage * (1.0 - d / chaseRange):F2}");
+        //    return 0.30 * advantage * (1.0 - d / chaseRange);
+        //}
         private double HuntPull(Point3D pos, IReadOnlyList<Point3D> victimSegs, BotSnake bot, SnakeGame game)
+            => HuntPull(pos, victimSegs, bot, game, out _);
+
+        private double HuntPull(Point3D pos, IReadOnlyList<Point3D> victimSegs, BotSnake bot, SnakeGame game,
+                                out bool killChance)
         {
-            // Минимальная добыча — 6 сегментов: у жертвы короче нечего
-            // отнять (MinKeepSegments = 5). Было MinKeepSegments — при 5
-            // охота стояла мёртво
+            killChance = false;
             if (victimSegs.Count < 6) return 0;
 
             Point3D tip = victimSegs[victimSegs.Count - 1];
-            double d = Math.Sqrt(DistanceSq(pos, tip));      // ← d объявлена ДО первого использования
+            Vector3D rel = new Vector3D(tip.X - pos.X, tip.Y - pos.Y, tip.Z - pos.Z);
+            double d = rel.Length;
 
             double advantage = 1.0 + (bot.Segments.Count - victimSegs.Count) / 20.0;
             if (advantage < 0.4) advantage = 0.4;
-            if (victimSegs.Count > 40) advantage += 0.3;   // длинный хвост — приманка
+            if (victimSegs.Count > 40) advantage += 0.3;
 
-            // Близко: тяга к укусу
+            Vector3D vf = new Vector3D(
+                tip.X - victimSegs[victimSegs.Count - 2].X,
+                tip.Y - victimSegs[victimSegs.Count - 2].Y,
+                tip.Z - victimSegs[victimSegs.Count - 2].Z);
+            if (vf.Length < 1e-9) vf = bot.Forward; else vf = vf.Normalized();
+
+            double dot = rel.X * vf.X + rel.Y * vf.Y + rel.Z * vf.Z;
+            bool intercept = false;
+            Point3D target = tip;
+
+            if (dot < -1e-3)
+            {
+                double lead = -d * d / (2.0 * dot);
+                if (lead > d) lead = d;
+                target = new Point3D(tip.X + vf.X * lead,
+                                     tip.Y + vf.Y * lead,
+                                     tip.Z + vf.Z * lead);
+                intercept = true;
+                killChance = true;      // перехват возможен — это реальная охота
+            }
+
+            double dd = Math.Sqrt(DistanceSq(pos, target));
             double biteRange = bot.Step * (GameConfig.Bot.LookaheadSteps + 10);
-            if (d < biteRange)
-                return (1.0 - d / biteRange) * advantage;
 
-            // Погоня: радиус — вся арена. Было 0.5 × арена —
-            // хвост за серединой поля бот «не видел»
+            if (dd < biteRange)
+            {
+                killChance = true;      // и так в зоне укуса
+                return (1.0 - dd / biteRange) * advantage * (intercept ? 1.5 : 1.0);
+            }
+
             double chaseRange = game.ArenaSize;
             if (d >= chaseRange) return 0;
 
-            //if (_huntLog++ % 40 == 0)
-            //    System.Diagnostics.Trace.WriteLine(
-            //        $"[Hunt] бот {bot.Id} дистанция до хвоста={d:F0} тяга={0.30 * advantage * (1.0 - d / chaseRange):F2}");
-            return 0.30 * advantage * (1.0 - d / chaseRange);
+            return 0.30 * advantage * (1.0 - d / chaseRange) * (intercept ? 2.0 : 0.8);
         }
 
         // Разброс прицеливания: случайный сдвиг поперёк линии огня,
         // растёт с дистанцией — «стреляет по sensación, не по лазеру»
-        private Vector3D AddAimError(Vector3D dir, double dist)
+        private Vector3D AddAimError(Vector3D dir, double dist, double aggr)
         {
             Vector3D helper = Math.Abs(dir.Y) < 0.9 ? new Vector3D(0, 1, 0) : new Vector3D(1, 0, 0);
             Vector3D perp = Vector3D.CrossProduct(dir, helper).Normalized();
             // Разброс прицеливания падает с агрессией: чем выше миссия,
             // тем точнее стрельба. Базовый AimError = 2.0
-            double err = GameConfig.Bot.AimError / GameConfig.Mission.BotAggression;
+            double err = GameConfig.Bot.AimError / aggr;
             double shift = (_rand.NextDouble() * 2 - 1) * err;
             return (dir + perp * (shift / Math.Max(dist, 1e-3))).Normalized();
         }

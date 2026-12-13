@@ -260,7 +260,7 @@ namespace Snake3D
             public const double RespawnDelay = 3.0;
             public const double MinSpawnDistance = 40.0;
             public const int KillScore = 100;
-            public const double MaxHealth = 3.0;
+            public const double MaxHealth = 5.0;
 
             // Радиус зоны отчуждения вокруг корабля игрока. Лог показал подлёты
             // на 3-4 юнита — хвосты ботов перекрывали кабину. Стартово 12,

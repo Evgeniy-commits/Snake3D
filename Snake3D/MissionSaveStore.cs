@@ -8,10 +8,10 @@ namespace Snake3D
     // Прогресс одного игрока в миссиях
     public class MissionProgress
     {
-        public string Name = "";
-        public int Level;
-        public int Score;
-        public DateTime SavedAt;
+        public string Name { get; set; } = "";
+        public int Level { get; set; }
+        public int Score { get; set; }
+        public DateTime SavedAt { get; set; }
     }
 
     // Один JSON-файл на всех игроков, ключ — имя
@@ -60,14 +60,14 @@ namespace Snake3D
             return list;
         }
 
-        public static void Save(string name, int level, int score)
+        public static void Save(string name, int level, int score, bool resetLevel = false)
         {
             if (string.IsNullOrWhiteSpace(name)) return;
 
             var d = Load();
             var p = d.TryGetValue(name, out var old) ? old : new MissionProgress();
             p.Name = name;
-            p.Level = Math.Max(level, p.Level);
+            p.Level = resetLevel ? level : Math.Max(level, p.Level);
             p.Score = Math.Max(score, p.Score);
             p.SavedAt = DateTime.UtcNow;
             d[name] = p;

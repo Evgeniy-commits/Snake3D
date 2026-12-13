@@ -425,7 +425,7 @@ namespace Snake3D
                         if (game.Mode == GameMode.Mission)
                             game.OnBotAteCrystalInMission(i);
                         else
-                            game.OnBotAteCrystal(i);
+                            game.OnBotAteCrystal(this, i);
 
                         if (Segments.Count < GameConfig.Bot.MaxLength)
                         {
@@ -453,9 +453,13 @@ namespace Snake3D
 
             // 6. Стрельба
             FireCooldown -= game.LogicInterval;
+
+            bool netFire = NetFireWanted; 
+            NetFireWanted = false;
+
             if (Ammo > 0 && FireCooldown <= 0)
             {
-                bool netFire = NetFireWanted; NetFireWanted = false;
+               
                 Vector3D aim = Forward;            //Forward: безопасный дефолт — выстрел по курсу
                 bool atPlayer = false;
 

@@ -10,10 +10,6 @@ namespace Snake3D.Net
         private readonly EventBasedNetListener _listener;
         private NetPeer? _server;
 
-        // ← FIX: поллинг переезжает с UI-потока на выделенный фоновый поток.
-        // DispatcherTimer голодал под рендером WPF — Poll() вызывался рывками
-        // с паузами 200–2200 мс ([NetPOLL]), пакеты копились в сокете и
-        // выгружались пачками. Отсюда рывки на госте
         private Thread? _pollThread;
         private volatile bool _running;
 
@@ -25,13 +21,18 @@ namespace Snake3D.Net
 
         public bool IsConnected => _server != null && _net.IsRunning;
 
+        // FIX DIAG: наружу для статистики NetworkClient.RawManager
+        public NetManager Manager => _net;
+
         public LiteNetLibTransport()
         {
             _listener = new EventBasedNetListener();
             _net = new NetManager(_listener)
             {
                 AutoRecycle = true,
-                IPv6Enabled = false
+                IPv6Enabled = false,
+                // MergeEnabled добавлено для поддержки слияния пакетов
+                //MergeEnabled = true
             };
 
             _listener.PeerConnectedEvent += p =>

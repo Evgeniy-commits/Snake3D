@@ -1472,7 +1472,19 @@ namespace Snake3DViewer
 		// иначе ячейки подсветки разъедутся с линиями сетки.
 		void SetHighlightGrid(double arenaSize, double cellSize)
 		{
-			_arenaHalf = arenaSize / 2.0;   // единая формула со стенами и сеткой
+			// Арена изменилась (переход между миссиями): старые ячейки не только
+			// висят на экране, но и удерживают геометрию под старые координаты.
+			// Ключи ячеек у арен разных размеров пересекаются — кэш с лживой
+			// геометрией надо именно вычистить, Erase недостаточно.
+			if (!_highlights->empty() &&
+				(std::abs(_arenaHalf - arenaSize / 2.0) > 1e-6 ||
+					std::abs(_cellSize - cellSize) > 1e-6))
+			{
+				ClearBoundaryHighlights();
+				_highlightLevels->clear();
+			}
+
+			_arenaHalf = arenaSize / 2.0;
 			_cellSize = cellSize;
 		}
 
@@ -3076,11 +3088,17 @@ namespace Snake3DViewer
 
 				// Смена режима — скрытие/восстановление прямо здесь,
 				// иначе один кадр висит со стёртыми сегментами
-				if (_viewMode == 1) UpdateCockpitHide(desiredEyeX, desiredEyeY, desiredEyeZ,
-					_dirX, _dirY, _dirZ);
-				//else RestoreCockpitHidden();
-				UpdateBotTailsNearCockpit();
-				return;				
+				if (_viewMode == 1)
+				{
+					UpdateCockpitHide(desiredEyeX, desiredEyeY, desiredEyeZ, _dirX, _dirY, _dirZ);
+					UpdateBotTailsNearCockpit();
+				}
+				else
+				{
+					RestoreCockpitHidden();
+					RestoreBotTails();
+				}
+				return;
 			}
 
 			// Кабина: скрытие ближних сегментов по дистанции до глаза.
@@ -3105,7 +3123,7 @@ namespace Snake3DViewer
 							_aisContext()->Display((*_snakeSegments)[i], Standard_False);
 					}
 					_cockpitHidden = nullptr;*/
-					RestoreCockpitHidden();
+					//RestoreCockpitHidden();
 				}
 			}
 
@@ -3256,8 +3274,17 @@ namespace Snake3DViewer
 			}
 		}
 
-		static bool _tailHideOn = true;          // тумблер (клавиша 8)
-		static const double kTailHideRadius = 6.0;
+		static bool _tailHideOn = true;						// тумблер (клавиша 2)
+		static const double kTailHideRadius = 5.0;			// стереть: ближе этого
+		static const double kTailKeepRadius = 7.5;			// вернуть: только дальше этого
+		static array<bool>^ _tailHiddenState = nullptr;		// спрятан ли слот этим механизмом
+
+		void EnsureTailState()
+		{
+			int need = 10000 + 4 * 512;
+			if (_tailHiddenState == nullptr || _tailHiddenState->Length < need)
+				_tailHiddenState = gcnew array<bool>(need);
+		}
 
 		void UpdateBotTailsNearCockpit()
 		{
@@ -3266,31 +3293,35 @@ namespace Snake3DViewer
 			Handle(Graphic3d_Camera) cam = _view()->Camera();
 			if (cam.IsNull()) return;
 
+			// Глаз берём из фактической камеры — как и раньше
 			const gp_Pnt eye(cam->Eye().X(), cam->Eye().Y(), cam->Eye().Z());
-			const double r2 = kTailHideRadius * kTailHideRadius;
 
+			EnsureTailState();
 			int hidden = 0, restored = 0;
 			for (int id = 10000; id < 10000 + 4 * 512; ++id)
 			{
 				if (id >= static_cast<int>(_snakeSegments->size())) break;
+				if (id % 512 < 2) continue;
 				if ((*_snakeSegments)[id].IsNull()) continue;
-				if (id % 512 < 2) continue;   // слоты 0–1 бота спрятаны навсегда — не трогаем
 
-				const gp_Pnt& pos = (*_positions)[id];
-				double dx = pos.X() - eye.X();
-				double dy = pos.Y() - eye.Y();
-				double dz = pos.Z() - eye.Z();
-				bool isNear = (dx * dx + dy * dy + dz * dz) < r2;
-				bool displayed = _aisContext()->IsDisplayed((*_snakeSegments)[id]);
+				double dx = (*_positions)[id].X() - eye.X();
+				double dy = (*_positions)[id].Y() - eye.Y();
+				double dz = (*_positions)[id].Z() - eye.Z();
+				double d2 = dx * dx + dy * dy + dz * dz;
 
-				if (isNear && displayed)
+				bool isNear = d2 < kTailHideRadius * kTailHideRadius;
+				bool isFar = d2 > kTailKeepRadius * kTailKeepRadius;
+
+				if (isNear && !_tailHiddenState[id])
 				{
 					_aisContext()->Erase((*_snakeSegments)[id], Standard_False);
+					_tailHiddenState[id] = true;
 					++hidden;
 				}
-				else if (!isNear && !displayed)
+				else if (isFar && _tailHiddenState[id])
 				{
 					_aisContext()->Display((*_snakeSegments)[id], Standard_False);
+					_tailHiddenState[id] = false;
 					++restored;
 				}
 			}
@@ -3308,19 +3339,26 @@ namespace Snake3DViewer
 			_tailHideOn = !_tailHideOn;
 			if (!_tailHideOn)
 			{
-				// вернуть всё спрятанное этим механизмом (пины 0–1 не трогаем)
-				for (int id = 10000; id < 10000 + 4 * 512; ++id)
-				{
-					if (id >= static_cast<int>(_snakeSegments->size())) break;
-					if (id % 512 < 2) continue;
-					if ((*_snakeSegments)[id].IsNull()) continue;
-					if (!_aisContext()->IsDisplayed((*_snakeSegments)[id]))
-						_aisContext()->Display((*_snakeSegments)[id], Standard_False);
-				}
+				RestoreBotTails();
 				_aisContext()->UpdateCurrentViewer();
 			}
 			System::Diagnostics::Trace::WriteLine(System::String::Format(
 				"[TailHide] вкл={0}", _tailHideOn));
+		}
+
+		// Возврат всех хвостов ботов, стёртых кабиной (пины 0–1 не трогаем)
+		void RestoreBotTails()
+		{
+			if (_aisContext().IsNull()) return;
+			EnsureTailState();
+			for (int id = 10000; id < 10000 + 4 * 512; ++id)
+			{
+				if (id >= static_cast<int>(_snakeSegments->size())) break;
+				if (!_tailHiddenState[id]) continue;
+				if ((*_snakeSegments)[id].IsNull()) continue;
+				_aisContext()->Display((*_snakeSegments)[id], Standard_False);
+				_tailHiddenState[id] = false;
+			}
 		}
 
 		// Выход из кабины: вернуть всё скрытое, сбросить состояние

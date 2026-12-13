@@ -728,6 +728,11 @@ namespace Snake3D
         // «спавнить, а потом прятать» не нужно нигде.
         public void ApplyOptions(GameOptions o)
         {
+            if (o.Mode != GameMode.Mission)
+                GameConfig.Mission.Level = 1;   // агрессия миссий не тащится в охоту
+
+            GameConfig.Difficulty.Current = o.Difficulty;
+
             System.Diagnostics.Trace.WriteLine(
                         $"[Options] арена={o.ArenaSize} сетка={o.GridStep} скорость={o.Speed} " +
                         $"кристаллы={o.CrystalCount} мины={o.MinesCount} стены={o.WallsOn} режим={o.Mode}");
@@ -859,6 +864,7 @@ namespace Snake3D
 
             // Портал предыдущей партии не переживает пересборку мира
             _portalActive = false;
+            _proxy.BeginPortal(0);
 
             _boosts.Clear();
             _boostOnField = false;
@@ -2226,6 +2232,7 @@ namespace Snake3D
         private void SpawnVictoryPortal()
         {
             if (_portalActive) return;
+            _proxy.ClosePortal();
 
             // Портал занимает место оружейного лабиринта: гасим коридор оружия
             // и с маршрутов ботов — depо больше не существует
@@ -2593,12 +2600,14 @@ namespace Snake3D
         }
 
         // Бот съел кристалл: убираем его так же, как это делает игрок
-        public void OnBotAteCrystal(int index)
+        public void OnBotAteCrystal(BotSnake bot, int index)
         {
             if (index < 0 || index >= _crystals.Count) return;
             _proxy.RemoveCrystalAt(index);
             _crystals.RemoveAt(index);
             EnsureCrystals();
+
+            bot.Score += 10;
 
             // Супер-кристаллы: боты тоже кормят минуту гигантов
             if (!_superActive)
@@ -2725,6 +2734,9 @@ namespace Snake3D
             });
             _proxy.AddProjectileAt(_projectiles.Count - 1,
                 wx, wy, wz, dir.X, dir.Y, dir.Z, GameConfig.Weapon.ProjectileSize);
+
+            // FIX ATTACK: репорт выстрела — дуло уже посчитано в (wx,wy,wz)
+            NetSnapshot.ReportAttack(0, dir, new Point3D(wx, wy, wz));
 
             _ammo--;
             _fireCooldown = GameConfig.Weapon.FireCooldown;
@@ -2908,6 +2920,9 @@ namespace Snake3D
             });
             _proxy.AddProjectileAt(_projectiles.Count - 1,
                 muzzle.X, muzzle.Y, muzzle.Z, dir.X, dir.Y, dir.Z, GameConfig.Weapon.ProjectileSize);
+
+            // FIX ATTACK: репорт выстрела бота
+            NetSnapshot.ReportAttack(0, dir, muzzle);
 
             ShotFired?.Invoke();
         }
