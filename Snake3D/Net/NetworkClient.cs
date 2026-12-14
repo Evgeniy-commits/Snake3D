@@ -181,7 +181,7 @@ namespace Snake3D.Net
             _w.Put(NetTags.INPUT);
             _w.Put((byte)NetSession.MySeat);
             _w.Put(code);
-            _transport.Send(_w.CopyData(), reliable: true);
+            _transport.Send(_w.CopyData(), reliable: false);
         }
 
         private void OnPacket(byte[] data)
@@ -210,7 +210,7 @@ namespace Snake3D.Net
 
             // FIX SHIP: печатаем только редкие теги — SNAPSHOT идёт 15/с и
             // INPUT сыплется на каждое нажатие, они забивали Output
-            if (tag != NetTags.SNAPSHOT && tag != NetTags.INPUT && tag != SnapshotChunker.Tag)
+            if (tag != NetTags.SNAPSHOT && tag != NetTags.INPUT && tag != SnapshotAssembler.ChunkTag)
                 System.Diagnostics.Trace.WriteLine($"[Net] гостю: tag={tag}");
 
             switch (tag)
@@ -283,15 +283,19 @@ namespace Snake3D.Net
                     }
                     break;
 
-                case NetTags.SNAPSHOT:
+                case SnapshotAssembler.ChunkTag:   // 0x5A: чанк длинного снапшота
                     if (NetSession.Role == NetRole.Guest)
                     {
-                        long sw = System.Diagnostics.Stopwatch.GetTimestamp();
-                        SnapshotReceived?.Invoke(r);
-                        long ms = (long)((System.Diagnostics.Stopwatch.GetTimestamp() - sw)
-                                         * 1000.0 / System.Diagnostics.Stopwatch.Frequency);
-                        if (ms > 100)
-                            System.Diagnostics.Trace.WriteLine($"[NetHND] обработка снапшота {ms} мс");
+                        var full = _assembler.Feed(r);
+                        if (full != null)
+                        {
+                            // Собранный буфер начинается с тега SNAPSHOT (его положил
+                            // NetSnapshot.Write). Снимаем тег — диспетчер его уже
+                            // съел для одиночного пути, приводим оба пути к одному виду
+                            var rr = new NetDataReader(full);
+                            if (rr.GetByte() == NetTags.SNAPSHOT)
+                                SnapshotReceived?.Invoke(rr);
+                        }
                     }
                     break;
 
@@ -312,6 +316,15 @@ namespace Snake3D.Net
                                 SnapshotReceived?.Invoke(new NetDataReader(full));   // тег не в начале — как есть
                         }
                     }
+                    break;
+
+                case NetTags.SNAPSHOT:
+                    // FIX NET-ONE-RECV: быстрый путь снапшота — одна датаграмма.
+                    // Тег OnPacket уже съел, SnapshotReceived ждёт данные ПОСЛЕ
+                    // тега — отдаём reader как есть (тот же контракт, что у
+                    // чанкового пути после снятия тега)
+                    if (NetSession.Role == NetRole.Guest)
+                        SnapshotReceived?.Invoke(r);
                     break;
 
                 case NetTags.INPUT:

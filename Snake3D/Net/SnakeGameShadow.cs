@@ -53,6 +53,7 @@ namespace Snake3D.Net
         // FIX LIST: храним последние позиции — хост держит константный счёт
         // (EnsureCrystals/EnsureMines), длина списка не меняется годами
         private List<Pnt>? _crystals, _mines, _supers, _shields, _boosts, _weapons;
+        private readonly Dictionary<int, Pnt> _crystalById = new();
 
         private bool _labBuilt;
         private int _labRingsPrev = -1;
@@ -126,17 +127,14 @@ namespace Snake3D.Net
         // вызова, в расчёте не участвует
         public void Apply(byte[] data, long arrivalMs)
         {
-            var r = new NetDataReader(data);          // ← FIX: разбор из стабильной копии
+            var r = new NetDataReader(data);
 
-            int tick = r.GetInt();            // FIX v2: тик хоста сохраняем, а не выбрасываем
-            float periodMs = r.GetFloat();   // FIX: период приходит с хоста, порядок чтения = порядку записи!
-            byte flags = r.GetByte();
+            int tick = r.GetInt();
+            float periodMs = r.GetFloat();
+            r.GetByte();               // flags — резерв
+            r.GetByte();               // rotMod — гостю не нужен, ротацию он видит по mode
             if (periodMs > 10f && periodMs < 500f) _tickPeriodMs = periodMs;
 
-            // FIX v4: отбраковка пакетов по номеру тика. Релей может переставить
-            // порядок или продублировать пакет: откат состояний назад — это и есть
-            // качели «мин=-0,5 → макс=1,5» из датчика. Большой скачок вниз — хост
-            // перезапустился, сбрасываем часы целиком
             if (_clockInit && tick < _lastTick)
             {
                 if (_lastTick - tick > 1000) _clockInit = false;   // рестарт хоста
@@ -144,47 +142,39 @@ namespace Snake3D.Net
             }
             int dTicks = _clockInit ? tick - _lastTick : 1;
 
-            // FIX v10: телепорт — только настоящий старт или длинный обрыв.
-            // Потеря 1–3 тиков (чанк-потери) — не телепорт, а сжатое
-            // воспроизведение: prev = старое cur, интервал растянут на число
-            // пропущенных тиков. Движение между состояниями существует —
-            // проигрываем его быстрее нормы, глазу незаметно
-            bool fresh = !_clockInit || dTicks > 5;
-            int miss = Math.Min(3, Math.Max(0, dTicks - 1));
-            _spanMs = _tickPeriodMs * (1 + miss);
+            // FIX LOSS: телепорт только при настоящем обрыве (>12 тиков).
+            // FIX LOSS 2: потолок пропусков поднят 3 → 8 — в плохой среде
+            // теряются целые окна, интервал растягивается до 9 периодов
+            bool fresh = !_clockInit || dTicks > 12;
+            int miss = dTicks > 0 ? Math.Min(8, Math.Max(0, dTicks - 1)) : 0;
+            // Дубль снапшота (dTicks==0) не ужимает растянутый интервал:
+            // prev=cur и так непрерывны, а span нужен прежний
+            if (dTicks > 0) _spanMs = _tickPeriodMs * (1 + miss);
 
-            // FIX DIAG: пропуски тиков копим для датчика — доля пропусков
-            // прямо показывает, как часто рвётся чанк
             _missedTicksAcc += miss;
             if (miss > 0) _missedEvents++;
 
-            // FIX v6: интервал прихода меряем по факту. Это единственная
-            // честная метрика темпа: чанки доезжают пачками, декларация
-            // хоста (65 мс) говорит о темпе генерации, а не доставки
-            long nowMs = Environment.TickCount64;
+            // Время прихода — из колбэка (arrivalMs), а не из момента выполнения
+            // на UI-потоке: под нагрузкой Apply опаздывает на 10–30 мс, и
+            // sinceArr в TickRender получается короче реального → картинка дёргается.
             if (_lastArrWall > 0)
             {
-                double gap = nowMs - _lastArrWall;
+                double gap = arrivalMs - _lastArrWall;
                 if (gap > 1.0 && gap < 500.0)
-                    _arrGapMs = _arrGapMs <= 0.0 ? gap : _arrGapMs * 0.85 + gap * 0.15;
+                    _arrGapMs = _arrGapMs <= 0.0 ? gap : _arrGapMs * 0.6 + gap * 0.4;
             }
-            _lastArrWall = nowMs;
-            _lastApplyArrMs = nowMs;
+            _lastArrWall = arrivalMs;
+            _lastApplyArrMs = arrivalMs;
 
             // ── игрок-хост: слот 0 = корабль ──
             var pSegs = ReadBody(r);
-            var pF = ReadVec(r);
-            var pU = ReadVec(r);
             var pPos = ReadPoint(r);
-            byte hShield = r.GetByte(); byte hBoost = r.GetByte();
-            int hHealth = r.GetInt(); int hScore = r.GetInt();
-            int hAmmo = r.GetInt();   // FIX HUD: добавлено вместе с Put в NetSnapshot.Write 
+            var pF = ReadByteVec(r);
+            var pU = ReadByteVec(r);
+            byte hFlags = r.GetByte();
+            int hHealth = r.GetByte(); int hScore = r.GetShort(); int hAmmo = r.GetByte();
+            bool hShield = (hFlags & 1) != 0; bool hBoost = (hFlags & 2) != 0;
 
-            // FIX v8: после пропуска тиков prev = cur — мир встаёт ровно на
-            // свежий снапшот за один кадр, без ползучего догоняния.
-            // FIX v10: ветка срабатывает только при настоящих обрывах
-            // (старт, рестарт хоста, >5 пропущенных тиков) — при потере
-            // 1–3 тиков идёт нормальный путь prev = старое cur
             if (fresh)
             {
                 _pPrev.Clear(); _pPrev.AddRange(pSegs);
@@ -200,17 +190,10 @@ namespace Snake3D.Net
 
             // ── боты ──
             int botCount = r.GetInt();
-            for (int n = 0; n < botCount; n++)
+            for (int nb = 0; nb < botCount; nb++)
             {
                 int id = r.GetByte();
                 bool alive = r.GetByte() == 1;
-                var segs = ReadBody(r);
-                var f = ReadVec(r);
-                var u = ReadVec(r);
-                byte bShield = r.GetByte(); byte bBoost = r.GetByte();
-                int bHealth = r.GetInt(); int bScore = r.GetInt();
-                int bAmmo = r.GetInt();   // FIX HUD
-
                 if (!alive)
                 {
                     if (id == OwnBotId) { MyDead = true; MyHealth = 0; }   // FIX HUD: свой бот умер
@@ -224,12 +207,55 @@ namespace Snake3D.Net
                     continue;
                 }
 
+                int mode = r.GetByte();
+                int len = r.GetByte();
+
+                List<Pnt>? fullSegs = null;
+                Pnt head;
+                if (mode == 0)
+                {
+                    fullSegs = ReadBody(r);
+                    head = fullSegs.Count > 0 ? fullSegs[0] : default;
+                }
+                else head = ReadPoint(r);
+
+                var f = ReadByteVec(r);
+                var u = ReadByteVec(r);
+                byte flags2 = r.GetByte();
+                int bHealth = r.GetByte(); int bScore = r.GetShort(); int bAmmo = r.GetByte();
+                bool bShield = (flags2 & 1) != 0; bool bBoost = (flags2 & 2) != 0;
+
+                List<Pnt> segs;
+                if (fullSegs != null)
+                {
+                    segs = fullSegs;
+                }
+                else if (_bots.TryGetValue(id, out var known) && known.Cur.Count > 0)
+                {
+                    // FIX LOSS: head-only бот — тело прошлого состояния, сдвинутое
+                    // на дельту головы. Змейка следует за головой, сдвиг хорошо
+                    // аппроксимирует изгиб; точное тело догонит при ротации
+                    var oh = known.Cur[0];
+                    segs = new List<Pnt>(known.Cur.Count);
+                    for (int k = 0; k < known.Cur.Count; k++)
+                    {
+                        var q = known.Cur[k];
+                        segs.Add(new Pnt(q.X + head.X - oh.X, q.Y + head.Y - oh.Y, q.Z + head.Z - oh.Z));
+                    }
+                }
+                else
+                {
+                    // FIX LOSS: бот впервые виден в head-only — синтез линии назад по курсу
+                    segs = new List<Pnt>(Math.Max(1, len));
+                    double sp = 2.0 * _t.SegmentRadius;
+                    for (int k = 0; k < len; k++)
+                        segs.Add(new Pnt(head.X - f.X * k * sp, head.Y - f.Y * k * sp, head.Z - f.Z * k * sp));
+                }
+
                 if (!_bots.TryGetValue(id, out var b)) _bots[id] = b = new BotBody();
-                b.Shield = bShield != 0; b.Boost = bBoost != 0;
+                b.Shield = bShield; b.Boost = bBoost;
                 b.Health = bHealth; b.Score = bScore; b.Ammo = bAmmo;
 
-                // FIX v8: как у игрока-хоста — свежий снапшот без скачка.
-                // FIX v10: только при настоящих обрывах, см. комментарий выше
                 if (fresh)
                 {
                     b.Prev.Clear(); b.Prev.AddRange(segs);
@@ -251,14 +277,12 @@ namespace Snake3D.Net
                 MyScore = me.Score; MyHealth = me.Health;
                 MyShield = me.Shield; MyBoost = me.Boost; MyAmmo = me.Ammo;
 
-                // FIX DIAG: рост хвоста — длина из снапшота против отрисованных сегментов
                 System.Diagnostics.Trace.WriteLine(
                    $"[GROW] тик={tick} мой бот: длина={me.Cur.Count} отрисовано={me.Rendered} очков={me.Score}");
             }
 
             // ── еда и объекты: статичные списки, ставим сразу ──
-            ApplyList(r, _p.ClearCrystals,
-                (i, q) => _p.AddCrystalAt(i, q.X, q.Y, q.Z, _t.CrystalRadius), ref _crystals);
+            ApplyCrystalSection(r);
             ApplyList(r, _p.ClearMines,
                 (i, q) => _p.AddMineAt(i, q.X, q.Y, q.Z, _t.SegmentRadius), ref _mines);
             ApplyList(r, _p.ClearSuperCrystals,
@@ -274,7 +298,7 @@ namespace Snake3D.Net
             int projCount = r.GetInt();
             var projPos = new List<Pnt>(projCount);
             var projDir = new List<Pnt>(projCount);
-            for (int i = 0; i < projCount; i++) { projPos.Add(ReadPoint(r)); projDir.Add(ReadVec(r)); }
+            for (int i = 0; i < projCount; i++) { projPos.Add(ReadPoint(r)); projDir.Add(ReadByteVec(r)); }
             if (projCount != _projCountPrev)
             {
                 _p.ClearProjectiles();
@@ -292,9 +316,8 @@ namespace Snake3D.Net
             var rings = new List<(Pnt pos, Pnt dir)>();
             if (labOpen)
             {
-                bool labChanged = r.GetByte() == 1;   // читаем флаг хоста
-
-                if (labChanged || !_labBuilt)          // точки есть только когда менялся
+                bool labChanged = r.GetByte() == 1;
+                if (labChanged || !_labBuilt)
                 {
                     int labN = r.GetInt();
                     var pts = new List<Pnt>(labN);
@@ -305,9 +328,9 @@ namespace Snake3D.Net
                         Pnt b = i + 1 < labN ? pts[i + 1] : pts[i - 1];
                         double dx = b.X - a.X, dy = b.Y - a.Y, dz = b.Z - a.Z;
                         if (i + 1 >= labN) { dx = -dx; dy = -dy; dz = -dz; }
-                        double len = Math.Sqrt(dx * dx + dy * dy + dz * dz);
-                        rings.Add(len > 1e-9
-                            ? (a, new Pnt(dx / len, dy / len, dz / len))
+                        double len2 = Math.Sqrt(dx * dx + dy * dy + dz * dz);
+                        rings.Add(len2 > 1e-9
+                            ? (a, new Pnt(dx / len2, dy / len2, dz / len2))
                             : (a, new Pnt(0, 1, 0)));
                     }
                 }
@@ -333,10 +356,9 @@ namespace Snake3D.Net
                 double hx = ownAtk.Cur[0].X, hy = ownAtk.Cur[0].Y, hz = ownAtk.Cur[0].Z;
                 for (int i = 0; i < atkN; i++)
                 {
-                    int seat = r.GetByte();
-                    var ad = ReadVec(r);
+                    r.GetByte();                    // seat
+                    var ad = ReadByteVec(r);
                     var af = ReadPoint(r);
-                    // фильтр «в меня стреляют»: выстрел грубо в мою сторону
                     double vx = hx - af.X, vy = hy - af.Y, vz = hz - af.Z;
                     double vl = Math.Sqrt(vx * vx + vy * vy + vz * vz);
                     if (vl < 1e-9) continue;
@@ -351,22 +373,13 @@ namespace Snake3D.Net
             }
             else
             {
-                // бот ещё не спавнился — список всё равно нужно дочитать
                 for (int i = 0; i < atkN; i++)
-                { r.GetByte(); ReadVec(r); ReadPoint(r); }
+                { r.GetByte(); ReadByteVec(r); ReadPoint(r); }
             }
             MyUnderAttack = underAttack;
 
-            // ── тайминг снапшотов ──
-            // FIX v9: часы рендера больше не нужны — альфа считается от времени
-            // прихода в TickRender и непрерывна ПО ПОСТРОЕНИЮ: на приходе
-            // позиция рендера = старое cur = новое prev, скачка нет ни при
-            // какой неровности доставки. Осталась только метка игрового
-            // времени хоста для HUD
             _curSnapTimeMs = tick * _tickPeriodMs;
-            _lastTick = tick;   // FIX v11: забытый апдейт — без него dTicks растёт
-                                // бесконечно, каждый снапшот считался fresh
-                                // (телепортом) и интерполяция не работала вовсе
+            _lastTick = tick;   // FIX v11: забытый апдейт — без него dTicks растёт бесконечно
             _clockInit = true;
 
             // первый снапшот: prev = cur — без скачка
@@ -384,7 +397,44 @@ namespace Snake3D.Net
                 _firstSnapDone = true;
             }
             _hasSnap = true;
-            _appliesN++;   // FIX v4: датчик применений в секунду — ключевой            
+            _appliesN++;
+        }
+
+        // FIX CRYSTAL-DELTA: режимы секции — 0 нет изменений, 1 полный список,
+        // 2 дельта (удалённые id + добавленные id с точками). Прокси
+        // перестраивается только когда состав действительно изменился.
+        // Формат зеркалит WriteCrystals на хосте — менять только синхронно!
+        private void ApplyCrystalSection(NetDataReader r)
+        {
+            byte mode = r.GetByte();
+            if (mode == 0) return;
+
+            if (mode == 1)
+            {
+                _crystalById.Clear();
+                int n = r.GetInt();
+                for (int i = 0; i < n; i++)
+                {
+                    int id = r.GetInt();
+                    _crystalById[id] = ReadPoint(r);
+                }
+            }
+            else
+            {
+                int remN = r.GetInt();
+                for (int i = 0; i < remN; i++) _crystalById.Remove(r.GetInt());
+                int addN = r.GetInt();
+                for (int i = 0; i < addN; i++)
+                {
+                    int id = r.GetInt();
+                    _crystalById[id] = ReadPoint(r);
+                }
+            }
+
+            _p.ClearCrystals();
+            int idx = 0;
+            foreach (var kv in _crystalById)
+                _p.AddCrystalAt(idx++, kv.Value.X, kv.Value.Y, kv.Value.Z, _t.CrystalRadius);
         }
 
         // Вызывается из OnFrame КАЖДЫЙ кадр: двигает сегменты, корабли и снаряды
@@ -405,16 +455,15 @@ namespace Snake3D.Net
 
             var sw = System.Diagnostics.Stopwatch.StartNew();   // DIAG
 
-            // FIX v9: альфа = доля интервала доставки, прошедшая с прихода
-            // свежего снапшота. База 0 (не 0,5!): рендер идёт строго между
-            // двумя последними снапшотами, на приходе позиция непрерывна —
-            // старое cur и есть новое prev. Потолок 1.25 — запас на джиттер,
-            // ниже нуля не опускаемся — рывков назад нет по построению.
-            // FIX v10: интервал растягивается на пропущенные тики — потеря
-            // 1–3 снапшотов проигрывается сжато, а не телепортом
-            double span = Math.Max(30.0, _spanMs > 0 ? _spanMs : (_arrGapMs > 0 ? _arrGapMs : _tickPeriodMs));
+            // span = max(заявленный период × потери, фактический интервал доставки).
+            // Если снапшоты фактически идут через 60 мс, растягиваем интерполяцию
+            // до 60 — alpha дойдёт ровно к приходу следующего снапшота, без
+            // джиттера. Никаких `miss` тут не нужно — _spanMs уже включает пропуски.
+            double tickSpan = _spanMs > 0 ? _spanMs : _tickPeriodMs;
+            double actualGap = _arrGapMs > 0 ? _arrGapMs : _tickPeriodMs;
+            double span = Math.Max(Math.Max(30.0, tickSpan), actualGap);
             double sinceArr = now - _lastApplyArrMs;
-            double alpha = Math.Max(0.0, Math.Min(1.25, sinceArr / span));
+            double alpha = Math.Max(0.0, Math.Min(1.0, sinceArr / span));
 
             // FIX v4: датчик — «применено/с» это главный маркер:
             // если применений меньше ~14, Apply недодаёт снапшотов — виноват путь
@@ -640,6 +689,16 @@ namespace Snake3D.Net
             short z = r.GetShort();
             return new(x / 10.0, y / 10.0, z / 10.0);
         }
+
+        // FIX NET-ONE: зеркало NetSnapshot.PutB — квантование ×127, смещение 128
+        private static Pnt ReadByteVec(NetDataReader r)
+        {
+            double x = (r.GetByte() - 128) / 127.0;
+            double y = (r.GetByte() - 128) / 127.0;
+            double z = (r.GetByte() - 128) / 127.0;
+            return new(x, y, z);
+        }
+
         private static Pnt ReadVec(NetDataReader r) => new(r.GetFloat(), r.GetFloat(), r.GetFloat());
 
         private double TimeSec() => (Environment.TickCount64 - _t0) / 1000.0;

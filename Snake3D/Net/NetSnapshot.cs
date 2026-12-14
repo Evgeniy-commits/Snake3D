@@ -3,20 +3,26 @@ using System.Collections.Generic;
 
 namespace Snake3D.Net
 {
+    // FIX NET-ONE: снапшот v3 — цель «одна датаграмма на тик».
+    // Раньше тик ехал тремя чанками и умирал при потере любого из двух
+    // последних — при потерях канала 60% выживало ~6% тиков. Теперь:
+    //   • тела ботов шлются по третям (ротация), в промежутках — только
+    //     голова, тело гость сдвигает сам;
+    //   • направления — по 3 байта вместо 12 (точности 1/127 достаточно);
+    //   • HUD — байты/шорты вместо интов.
+    // Если тик всё же не влез (например, обновился список кристаллов) —
+    // срабатывает прежний чанк-фолбэк, он сохранён.
     public static class NetSnapshot
     {
-        // FIX NET-SIZE: точка 12 байт → 6. Шкала 100 = точность 0,01 юнита.
-        // ВАЖНО: диапазон short — ±327.67 юнита. Если арена крупнее —
-        // уменьшите SCALE до 10 (точность 0,1). Обе стороны меняются синхронно
+        public const int MaxDatagram = 950;   // порог: выше — чанк-фолбэк
+
+        // FIX NET-SIZE: точка 12 байт → 6. Шкала 10 = точность 0,1 юнита.
+        // ВАЖНО: диапазон short — ±3276,7 юнита. Обе стороны меняются синхронно
         private const double SCALE = 10.0;
 
-        // FIX NET-SIZE: статичные списки шлём только при изменении.
-        // После изменения дублируем 3 тика — переживаем потерю чанка
-        static readonly Dictionary<string, List<Point3D>> _prevLists = new();
-        static readonly Dictionary<string, int> _resend = new();
-
-        // FIX ATTACK: выстрелы за тик — гости подсвечивают направление атаки.
-        // victimSeat: 0 = по всем гостям, N = конкретное место
+        // ── FIX ATTACK: выстрелы за тик. Копятся через ReportAttack из SnakeGame
+        // (сигнатура прежняя — вызовы менять не нужно), выгружаются в Snap
+        // через DrainAttacks при сборке снапшота
         public struct AttackEvent { public byte VictimSeat; public Vector3D Dir; public Point3D From; }
         static readonly List<AttackEvent> _attacks = new();
 
@@ -26,114 +32,85 @@ namespace Snake3D.Net
             _attacks.Add(new AttackEvent { VictimSeat = (byte)victimSeat, Dir = dir, From = from });
         }
 
-        // Вызывать при новом госте в комнате: свежеподключённый не видел
-        // прошлых состояний — иначе «0 = не менялся» оставит его без арены
-        public static void ResetStaticCache()
+        public static List<AttackEvent> DrainAttacks()
         {
-            _prevLists.Clear();
-            _resend.Clear();
+            if (_attacks.Count == 0) return new List<AttackEvent>();
+            var l = new List<AttackEvent>(_attacks);
+            _attacks.Clear();
+            return l;
         }
 
-        public static void Write(NetDataWriter w, SnakeGame g, int tick)
+        // ── FIX NET-ONE: трекинг изменений списков — бывшая логика WriteList.
+        // null = «не менялся, гость пропустит». После изменения список
+        // дублируется ещё 3 тика — переживаем потерю одного пакета
+        static readonly Dictionary<string, List<Point3D>> _prevLists = new();
+        static readonly Dictionary<string, int> _resend = new();
+
+        // ── FIX CRYSTAL-DELTA: реестр кристаллов с постоянными id.
+        // Синхронизация по позиции: кристаллы не двигаются, новая точка =
+        // спавн, исчезнувшая точка = съедено
+        static readonly Dictionary<int, (double X, double Y, double Z)> _crystalCur = new();
+        static Dictionary<int, (double X, double Y, double Z)> _crystalSent = new();
+        static readonly Dictionary<(double X, double Y, double Z), int> _crystalPosId = new();
+        static readonly HashSet<(double X, double Y, double Z)> _crystalSeen = new();
+        static readonly List<(double X, double Y, double Z)> _crystalGone = new();
+        static int _crystalNextId;
+        static int _ticksSinceCrystalFull;
+
+        // FIX CRYSTAL-JITTER: ключ позиции квантуется до той же шкалы,
+        // что и сетевая точка (PutP, 0,1 юнита) — FP-джиттер ниже 0,05
+        // больше не churn'ит реестр и не раздувает снапшот
+        static double Q(double v) => Math.Round(v * 10.0) / 10.0;
+
+        // Вызывать каждый тик в LogicTick на хосте — вместо TrackList("crystals", ...)
+        public static void SyncCrystals(IReadOnlyList<Point3D> list)
         {
-            w.Put(NetTags.SNAPSHOT);
-            w.Put(tick);
-            w.Put((float)g.LogicInterval);
-            w.Put((byte)((g.IsRunning ? 1 : 0) | (g.IsPaused ? 2 : 0)));
-
-            // ── игрок-хост ──
-            WriteBody(w, g.PlayerSegments);
-            PutVec(w, g.Forward);
-            PutVec(w, g.Up);
-            PutPoint(w, g.Head);
-            w.Put((byte)(g.ProtectionActive ? 1 : 0));
-            w.Put((byte)(g.BoostActive ? 1 : 0));
-            w.Put((int)g.Health);
-            w.Put((int)g.Score);
-            w.Put((int)g.Ammo);
-
-            // ── боты ──
-            w.Put(g.Bots.Count);
-            foreach (var b in g.Bots)
+            _crystalSeen.Clear();
+            foreach (var p in list)
             {
-                w.Put((byte)b.Id);
-                w.Put((byte)(b.IsAlive ? 1 : 0));
-                WriteBody(w, b.Segments);
-                PutVec(w, b.Forward);
-                PutVec(w, b.Up);
-                w.Put((byte)(b.ShieldActive ? 1 : 0));
-                w.Put((byte)(b.BoostActive ? 1 : 0));
-                w.Put((int)b.Health);
-                w.Put((int)b.Score);
-                w.Put((int)b.Ammo);
+                var key = (Q(p.X), Q(p.Y), Q(p.Z));   // FIX CRYSTAL-JITTER
+                if (!_crystalSeen.Add(key)) continue;          // дубли позиций пропускаем
+                if (!_crystalPosId.TryGetValue(key, out int id))
+                {
+                    id = _crystalNextId++;
+                    _crystalPosId[key] = id;
+                    _crystalCur[id] = key;
+                }
             }
-
-            // ── объекты арены: только изменившиеся ──
-            WriteList(w, "crystals", g.Crystals);
-            WriteList(w, "mines", g.Mines);
-            WriteList(w, "supers", g.SuperCrystals);
-            WriteList(w, "shields", g.Shields);
-            WriteList(w, "boosts", g.Boosts);
-            WriteList(w, "weapons", g.WeaponPickups);
-
-            // ── снаряды: через публичные доступы ──
-            w.Put(g.ProjectileCount);
-            for (int i = 0; i < g.ProjectileCount; i++)
+            // исчезнувшие позиции — съеденные кристаллы
+            _crystalGone.Clear();
+            foreach (var kv in _crystalPosId)
+                if (!_crystalSeen.Contains(kv.Key)) _crystalGone.Add(kv.Key);
+            foreach (var key in _crystalGone)
             {
-                PutPoint(w, g.GetProjectilePos(i));
-                PutVec(w, g.GetProjectileDir(i));
+                _crystalCur.Remove(_crystalPosId[key]);
+                _crystalPosId.Remove(key);
             }
-
-            // ── лабиринт: только точки пути, только изменившиеся ──
-            w.Put((byte)(g.LabOpen ? 1 : 0));
-            if (g.LabOpen) WriteList(w, "labpath", g.LabPath);
-
-            // ── FIX ATTACK: выстрелы за тик, в самом конце пакета ──
-            w.Put(_attacks.Count);
-            foreach (var a in _attacks)
-            {
-                w.Put(a.VictimSeat);
-                PutVec(w, a.Dir);
-                PutPoint(w, a.From);
-            }
-            _attacks.Clear();   // накопитель за тик: следующий тик — с чистого
         }
 
-        static void WriteBody(NetDataWriter w, System.Collections.Generic.IReadOnlyList<Point3D> segs)
-        {
-            w.Put(segs.Count);
-            foreach (var s in segs) PutPoint(w, s);
-        }
-        static void WritePoints(NetDataWriter w, System.Collections.Generic.IReadOnlyList<Point3D> list)
-        {
-            w.Put(list.Count);
-            foreach (var p in list) PutPoint(w, p);
-        }
-
-        static void WriteList(NetDataWriter w, string key, IReadOnlyList<Point3D> list)
+        public static double[]? TrackList(string key, IReadOnlyList<Point3D> list)
         {
             bool same = _prevLists.TryGetValue(key, out var prev) &&
-                        prev.Count == list.Count &&
-                        SamePoints(prev, list);
+                       prev.Count == list.Count && SamePoints(prev, list);
 
-            // Повтор после изменения: переживаем потерю чанка с флагом 1
             if (same && _resend.TryGetValue(key, out int left) && left > 0)
             {
-                _resend[key] = left - 1;
+                _resend[key] = left - 1;   // повтор после изменения
                 same = false;
             }
 
-            if (same)
+            if (same) return null;
+
+            _prevLists[key] = new List<Point3D>(list);
+            _resend[key] = 3;
+            var arr = new double[list.Count * 3];
+            for (int i = 0; i < list.Count; i++)
             {
-                w.Put((byte)0);                    // не менялся — только флаг
+                arr[i * 3] = list[i].X;
+                arr[i * 3 + 1] = list[i].Y;
+                arr[i * 3 + 2] = list[i].Z;
             }
-            else
-            {
-                _prevLists[key] = new List<Point3D>(list);
-                _resend[key] = 3;
-                w.Put((byte)1);
-                WritePoints(w, list);              // полный список — прежний формат после флага
-            }
+            return arr;
         }
 
         static bool SamePoints(List<Point3D> a, IReadOnlyList<Point3D> b)
@@ -143,16 +120,225 @@ namespace Snake3D.Net
             return true;
         }
 
-        // FIX NET-SIZE: точка 12 байт → 6 (3 × short, шкала 100)
-        static void PutPoint(NetDataWriter w, Point3D p)
+        // Вызывать при новом госте в комнате: свежеподключённый не видел
+        // прошлых состояний — иначе «0 = не менялся» оставит его без арены.
+        // Место вызова прежнее — сигнатура не изменилась
+        public static void ResetStaticCache()
         {
-            w.Put((short)Math.Clamp(Math.Round(p.X * SCALE), short.MinValue, short.MaxValue));
-            w.Put((short)Math.Clamp(Math.Round(p.Y * SCALE), short.MinValue, short.MaxValue));
-            w.Put((short)Math.Clamp(Math.Round(p.Z * SCALE), short.MinValue, short.MaxValue));
+            _prevLists.Clear();
+            _resend.Clear();
+            _attacks.Clear();
+            _crystalSent.Clear();              // FIX CRYSTAL-DELTA: новый гость
+            _ticksSinceCrystalFull = 0;        // получит полный список первым тиком
         }
 
-        // FIX NET-SIZE: векторы ориентации остаются float — точность нужна
-        static void PutVec(NetDataWriter w, Vector3D v)
-        { w.Put((float)v.X); w.Put((float)v.Y); w.Put((float)v.Z); }
+        public sealed class Bot
+        {
+            public int Id;
+            public bool Alive = true;
+            public bool ForceFull;                            // свой бот гостя — полное тело каждый тик
+            public double[] SegsXYZ = Array.Empty<double>();  // x,y,z подряд, мировые координаты
+            public double FX, FY, FZ, UX, UY, UZ;
+            public int Health = 5, Score, Ammo;
+            public bool Shield, Boost;
+        }
+
+        // Данные одного снапшота — заполняется в LogicTick из состояния игры
+        public sealed class Snap
+        {
+            public int Tick;
+            public float PeriodMs = 65f;
+            public int RotMod = 3;
+            public double[] HostSegsXYZ = Array.Empty<double>();
+            public double HostFX, HostFY, HostFZ, HostUX, HostUY, HostUZ;
+            public double HostPX, HostPY, HostPZ;
+            public int HostHealth = 5, HostScore, HostAmmo;
+            public bool HostShield, HostBoost;
+            public readonly List<Bot> Bots = new();
+
+            // FIX CRYSTAL-DELTA: кристаллы теперь гоняются реестром SyncCrystals/
+            // WriteCrystals — поле оставлено для совместимости, не используется
+            // null = «список не менялся» — гость пропустит
+            public double[]? Crystals, Mines, Supers, Shields, Boosts, Weapons;
+            public double[] ProjPosXYZ = Array.Empty<double>();
+            public double[] ProjDirXYZ = Array.Empty<double>();
+            public bool LabOpen;
+            public double[]? LabPts;                          // null = не менялся
+            public readonly List<int> AtkSeat = new();
+            public readonly List<double> AtkDirXYZ = new();
+            public readonly List<double> AtkPosXYZ = new();
+        }
+
+        public static void Write(NetDataWriter w, Snap s)
+        {
+            w.Put(NetTags.SNAPSHOT);   // FIX: тег обязателен — его снимает
+                                       // диспетчер NetworkClient перед SnapshotReceived
+            w.Put(s.Tick);
+            w.Put(s.PeriodMs);
+            w.Put((byte)0);                        // flags — резерв
+            w.Put((byte)Math.Max(1, s.RotMod));
+
+            // ── игрок-хост ──
+            WriteBody(w, s.HostSegsXYZ);
+            PutP(w, s.HostPX, s.HostPY, s.HostPZ);
+            PutB(w, s.HostFX, s.HostFY, s.HostFZ);
+            PutB(w, s.HostUX, s.HostUY, s.HostUZ);
+            w.Put((byte)((s.HostShield ? 1 : 0) | (s.HostBoost ? 2 : 0)));
+            w.Put((byte)Math.Clamp(s.HostHealth, 0, 255));
+            w.Put((short)Math.Clamp(s.HostScore, short.MinValue, short.MaxValue));
+            w.Put((byte)Math.Clamp(s.HostAmmo, 0, 255));
+
+            // ── боты: ротация полных тел ──
+            w.Put(s.Bots.Count);
+            int bucket = s.RotMod > 0 ? Math.Abs(s.Tick) % s.RotMod : 0;
+            foreach (var b in s.Bots)
+            {
+                w.Put((byte)b.Id);
+                w.Put((byte)(b.Alive ? 1 : 0));
+                if (!b.Alive) continue;
+
+                int len = b.SegsXYZ.Length / 3;
+                bool full = b.ForceFull || len == 0 ||
+                            (s.RotMod > 0 && b.Id % s.RotMod == bucket);
+                w.Put((byte)(full ? 0 : 1));
+                w.Put((byte)Math.Min(len, 255));
+                if (full) WriteBody(w, b.SegsXYZ);
+                else PutP(w, b.SegsXYZ[0], b.SegsXYZ[1], b.SegsXYZ[2]);   // только голова
+
+                PutB(w, b.FX, b.FY, b.FZ);
+                PutB(w, b.UX, b.UY, b.UZ);
+                w.Put((byte)((b.Shield ? 1 : 0) | (b.Boost ? 2 : 0)));
+                w.Put((byte)Math.Clamp(b.Health, 0, 255));
+                w.Put((short)Math.Clamp(b.Score, short.MinValue, short.MaxValue));
+                w.Put((byte)Math.Clamp(b.Ammo, 0, 255));
+            }
+
+            // ── списки (только при изменении) ──
+            WriteCrystals(w);      // FIX CRYSTAL-DELTA: дельта вместо полного списка
+            WriteList(w, s.Mines);
+            WriteList(w, s.Supers);
+            WriteList(w, s.Shields);
+            WriteList(w, s.Boosts);
+            WriteList(w, s.Weapons);
+
+            // ── снаряды ──
+            int pc = s.ProjPosXYZ.Length / 3;
+            w.Put(pc);
+            for (int i = 0; i < pc; i++)
+            {
+                PutP(w, s.ProjPosXYZ[i * 3], s.ProjPosXYZ[i * 3 + 1], s.ProjPosXYZ[i * 3 + 2]);
+                PutB(w, s.ProjDirXYZ[i * 3], s.ProjDirXYZ[i * 3 + 1], s.ProjDirXYZ[i * 3 + 2]);
+            }
+
+            // ── лабиринт ──
+            w.Put(s.LabOpen ? (byte)1 : (byte)0);
+            if (s.LabOpen)
+            {
+                if (s.LabPts == null) w.Put((byte)0);
+                else
+                {
+                    w.Put((byte)1);
+                    int n = s.LabPts.Length / 3;
+                    w.Put(n);
+                    for (int i = 0; i < n; i++)
+                        PutP(w, s.LabPts[i * 3], s.LabPts[i * 3 + 1], s.LabPts[i * 3 + 2]);
+                }
+            }
+
+            // ── выстрелы ──
+            int an = s.AtkSeat.Count;
+            w.Put(an);
+            for (int i = 0; i < an; i++)
+            {
+                w.Put(s.AtkSeat[i]);
+                PutB(w, s.AtkDirXYZ[i * 3], s.AtkDirXYZ[i * 3 + 1], s.AtkDirXYZ[i * 3 + 2]);
+                PutP(w, s.AtkPosXYZ[i * 3], s.AtkPosXYZ[i * 3 + 1], s.AtkPosXYZ[i * 3 + 2]);
+            }
+        }
+
+        private static void WriteBody(NetDataWriter w, double[] xyz)
+        {
+            int n = xyz.Length / 3;
+            w.Put(n);
+            for (int i = 0; i < n; i++) PutP(w, xyz[i * 3], xyz[i * 3 + 1], xyz[i * 3 + 2]);
+        }
+
+        // FIX CRYSTAL-DELTA: секция кристаллов — три режима.
+        // 0 = не менялся (1 байт), 1 = полный список, 2 = дельта.
+        // Полный — на первом тике, раз в 30 тиков (ресинк) и при больших
+        // изменениях; между ними — только удалённые id и добавленные id+точка
+        private static void WriteCrystals(NetDataWriter w)
+        {
+            int remN = 0, addN = 0;
+            foreach (var kv in _crystalSent)
+                if (!_crystalCur.ContainsKey(kv.Key)) remN++;
+            foreach (var kv in _crystalCur)
+                if (!_crystalSent.TryGetValue(kv.Key, out var p) ||
+                    p.X != kv.Value.X || p.Y != kv.Value.Y || p.Z != kv.Value.Z) addN++;
+
+            bool full = _crystalSent.Count == 0 || _ticksSinceCrystalFull >= 30 ||
+                        addN + remN > _crystalCur.Count / 2;
+
+            // FIX CRYSTAL-JITTER: диагностика churn — сколько позиций меняется за тик
+            if (remN + addN > 0)
+                System.Diagnostics.Trace.WriteLine(
+                    $"[Net→] крист-дельта: -{remN} +{addN} полный={full}");
+
+            if (full)
+            {
+                w.Put((byte)1);
+                w.Put(_crystalCur.Count);
+                foreach (var kv in _crystalCur)
+                {
+                    w.Put(kv.Key);
+                    PutP(w, kv.Value.X, kv.Value.Y, kv.Value.Z);
+                }
+                _crystalSent = new Dictionary<int, (double, double, double)>(_crystalCur);
+                _ticksSinceCrystalFull = 0;
+            }
+            else if (remN == 0 && addN == 0)
+            {
+                w.Put((byte)0);
+            }
+            else
+            {
+                w.Put((byte)2);
+                w.Put(remN);
+                foreach (var kv in _crystalSent)
+                    if (!_crystalCur.ContainsKey(kv.Key)) w.Put(kv.Key);
+                w.Put(addN);
+                foreach (var kv in _crystalCur)
+                    if (!_crystalSent.TryGetValue(kv.Key, out var p) ||
+                        p.X != kv.Value.X || p.Y != kv.Value.Y || p.Z != kv.Value.Z)
+                    { w.Put(kv.Key); PutP(w, kv.Value.X, kv.Value.Y, kv.Value.Z); }
+
+                foreach (var id in _crystalSent.Keys)
+                    if (!_crystalCur.ContainsKey(id)) _crystalSent.Remove(id);
+                foreach (var kv in _crystalCur) _crystalSent[kv.Key] = kv.Value;
+            }
+            _ticksSinceCrystalFull++;
+        }
+
+        private static void WriteList(NetDataWriter w, double[]? pts)
+        {
+            if (pts == null) { w.Put((byte)0); return; }
+            w.Put((byte)1);
+            int n = pts.Length / 3;
+            w.Put(n);
+            for (int i = 0; i < n; i++) PutP(w, pts[i * 3], pts[i * 3 + 1], pts[i * 3 + 2]);
+        }
+
+        // FIX NET-SIZE: точка 6 байт (3 × short, шкала 10) — общая для обеих версий
+        private static void PutP(NetDataWriter w, double x, double y, double z)
+        { w.Put(Clip10(x)); w.Put(Clip10(y)); w.Put(Clip10(z)); }
+
+        private static short Clip10(double v) =>
+            (short)Math.Clamp((long)Math.Round(v * 10.0), -32767, 32767);
+
+        private static void PutB(NetDataWriter w, double x, double y, double z)
+        { w.Put(Quant(x)); w.Put(Quant(y)); w.Put(Quant(z)); }
+
+        private static byte Quant(double v) =>
+            (byte)Math.Clamp((int)Math.Round(v * 127.0) + 128, 0, 255);
     }
 }

@@ -182,6 +182,17 @@ namespace Snake3DViewer
 		std::vector<gp_Vec>* _segmentDirs;
 		std::vector<gp_Pnt>* _segApplied;      // последняя реально применённая позиция
 
+		// ── Culling: сегменты вне конуса камеры Erase'ятся и Display'ятся при входе.
+		// _segVisible — сейчас ли шейп на сцене.
+		// _segManualHide — был явный HideSegment (голова корабля, кабина).
+		// Такие НЕ показываем никогда, даже в конусе.
+		std::vector<bool>* _segVisible;
+		std::vector<bool>* _segManualHide;
+
+		// Диагностика [Cull]: сколько Erase/Display за секунду
+		int _cullErased, _cullShown;
+		long _cullLastMs = 0;
+
 		double _segAppliedSpin = -1e9;
 		double _camDebt = 0.0;   // накопленный за последние кадры угол поворота камеры
 		double _headAppliedX = 1e9, _headAppliedY = 1e9, _headAppliedZ = 1e9;
@@ -203,6 +214,9 @@ namespace Snake3DViewer
 		std::vector<gp_Pnt>* _crystalBase;
 		// Малые ореолы обычных кристаллов: индекс совпадает с индексом кристалла.
 		std::vector<Handle(AIS_Shape)>* _crystalHalos;
+
+		std::vector<bool>* _crystalsVisible;
+		std::vector<bool>* _crystalHalosVisible;
 
 		// ── 2.7 Супер-кристаллы ──
 		std::vector<Handle(AIS_Shape)>* _superCrystals;
@@ -235,6 +249,7 @@ namespace Snake3DViewer
 
 		// ── 2.9 Мины ──
 		std::vector<Handle(AIS_Shape)>* _mines;
+		std::vector<bool>* _minesVisible;
 		std::vector<gp_Pnt>* _mineBase;
 		std::vector<Handle(AIS_Shape)>* _mineFree;   // пул переиспользуемых мин
 
@@ -352,12 +367,17 @@ namespace Snake3DViewer
 			_basePositions = new std::vector<gp_Pnt>();
 			_positions = new std::vector<gp_Pnt>();
 			_segApplied = new std::vector<gp_Pnt>();
+			_segVisible = new std::vector<bool>();
+			_segManualHide = new std::vector<bool>();
 			_crystals = new std::vector<Handle(AIS_Shape)>();
 			_crystalBase = new std::vector<gp_Pnt>();
 			_superCrystals = new std::vector<Handle(AIS_Shape)>();
 			_superSpheres = new std::vector<Handle(AIS_Shape)>();
 			_superBase = new std::vector<gp_Pnt>();
 			_mines = new std::vector<Handle(AIS_Shape)>();
+			_crystalsVisible = new std::vector<bool>();
+			_crystalHalosVisible = new std::vector<bool>();
+			_minesVisible = new std::vector<bool>();
 			_mineBase = new std::vector<gp_Pnt>();
 			_mineFree = new std::vector<Handle(AIS_Shape)>();
 			_models = new std::vector<TopoDS_Shape*>();
@@ -431,10 +451,14 @@ namespace Snake3DViewer
 			delete _basePositions; _basePositions = nullptr;
 			delete _positions; _positions = nullptr;
 			delete _segApplied; _segApplied = nullptr;
+			delete _segVisible; _segVisible = nullptr;
+			delete _segManualHide; _segManualHide = nullptr;
 
 			delete _headModel; _headModel = nullptr;
 
 			delete _crystals; _crystals = nullptr;
+			delete _crystalsVisible; _crystalsVisible = nullptr;
+			delete _crystalHalosVisible; _crystalHalosVisible = nullptr;
 			delete _superCrystals; _superCrystals = nullptr;
 			delete _superSpheres; _superSpheres = nullptr;
 
@@ -452,6 +476,7 @@ namespace Snake3DViewer
 			delete _crystalBase;   _crystalBase = nullptr;
 			delete _superBase;	   _superBase = nullptr;
 			delete _mines;         _mines = nullptr;
+			delete _minesVisible; _minesVisible = nullptr;
 			delete _mineBase;      _mineBase = nullptr;
 			delete _mineFree;      _mineFree = nullptr;
 			delete _segmentDirs;   _segmentDirs = nullptr;
@@ -488,10 +513,14 @@ namespace Snake3DViewer
 			delete _basePositions; _basePositions = nullptr;
 			delete _positions; _positions = nullptr;
 			delete _segApplied; _segApplied = nullptr;
+			delete _segVisible; _segVisible = nullptr;
+			delete _segManualHide; _segManualHide = nullptr;
 
 			delete _headModel; _headModel = nullptr;
 
 			delete _crystals; _crystals = nullptr;
+			delete _crystalsVisible; _crystalsVisible = nullptr;
+			delete _crystalHalosVisible; _crystalHalosVisible = nullptr;
 			delete _superCrystals; _superCrystals = nullptr;
 			delete _superSpheres; _superSpheres = nullptr;
 
@@ -509,6 +538,7 @@ namespace Snake3DViewer
 			delete _crystalBase;   _crystalBase = nullptr;
 			delete _superBase;	   _superBase = nullptr;
 			delete _mines;         _mines = nullptr;
+			delete _minesVisible; _minesVisible = nullptr;
 			delete _mineBase;      _mineBase = nullptr;
 			delete _mineFree;      _mineFree = nullptr;
 			delete _segmentDirs;   _segmentDirs = nullptr;
@@ -902,7 +932,9 @@ namespace Snake3DViewer
 					_basePositions->push_back(gp_Pnt(0, 0, 0));
 					_positions->push_back(gp_Pnt(0, 0, 0));
 					_segmentDirs->push_back(gp_Vec(0, 1, 0));
-					_segApplied->push_back(gp_Pnt(1e18, 1e18, 1e18));   // для резерва/роста					
+					_segApplied->push_back(gp_Pnt(1e18, 1e18, 1e18));   // для резерва/роста
+					_segVisible->push_back(false);
+					_segManualHide->push_back(false);					
 				}
 			}
 
@@ -1027,6 +1059,8 @@ namespace Snake3DViewer
 				(*_positions)[index] = center;
 				(*_segmentDirs)[index] = gp_Vec(0, 1, 0);
 				(*_segApplied)[index] = gp_Pnt(1e18, 1e18, 1e18);
+				(*_segVisible)[index] = true;
+				(*_segManualHide)[index] = false;
 			}
 			else if (index == static_cast<int>(_snakeSegments->size()))
 			{
@@ -1036,6 +1070,8 @@ namespace Snake3DViewer
 				_positions->push_back(center);
 				_segmentDirs->push_back(gp_Vec(0, 1, 0));
 				_segApplied->push_back(gp_Pnt(1e18, 1e18, 1e18));
+				_segVisible->push_back(true);
+				_segManualHide->push_back(false);
 			}
 			else
 			{
@@ -1048,6 +1084,8 @@ namespace Snake3DViewer
 				(*_segmentDirs)[index] = gp_Vec(0, 1, 0);
 				(*_segApplied)[index] = gp_Pnt(1e18, 1e18, 1e18);
 				_frameDirty++;
+				(*_segVisible)[index] = true;
+				(*_segManualHide)[index] = false;
 			}
 
 			_frameDirty++;
@@ -1061,7 +1099,9 @@ namespace Snake3DViewer
 			if ((*_snakeSegments)[index].IsNull()) return;
 			if (!_aisContext().IsNull())
 				_aisContext()->Erase((*_snakeSegments)[index], Standard_False);
-			PinSegmentHidden(index);   // закрепить: CockpitHide не покажет этот слот никогда
+			PinSegmentHidden(index);
+			if ((size_t)index < _segVisible->size()) (*_segVisible)[index] = false;
+			if ((size_t)index < _segManualHide->size()) (*_segManualHide)[index] = true;
 			_frameDirty++;
 		}
 
@@ -1070,29 +1110,66 @@ namespace Snake3DViewer
 			if (index < 0 || index >= static_cast<int>(_snakeSegments->size())) return;
 			gp_Pnt newPos(x, y, z);
 
-			// Позицию фиксируем даже для скрытого слота: от неё сосед
-			// считает направление цепочки (у ботов слоты 0–1 спрятаны,
-			// у игрока слот 0 — заглушка корабля). Проверка живости шейпа
-			// теперь ПОСЛЕ записи позиции — иначе сосед навсегда видит
-			// замороженную спавн-точку.
+			// Позиция обновляется ВСЕГДА — соседний сегмент читает её для направления
 			if (index < static_cast<int>(_positions->size()))
 				(*_positions)[index] = newPos;
 
-			if ((*_snakeSegments)[index].IsNull()) return;   // пустой слот — двигать нечего
+			if ((*_snakeSegments)[index].IsNull()) return;
 
-			// Guard clause: позиция и спин не менялись — шейп уже актуален.
-			// Обновляем только служебные данные и выходим, Redraw не пачкаем.
+			// ── Ручное скрытие (HideSegment / CockpitHide): не показывать никогда ──
+			if (index < static_cast<int>(_segManualHide->size()) && (*_segManualHide)[index])
+				return;
+
+			// Defensive resize (после RemoveAllSnake + повторного AddSegment)
+			if (index >= static_cast<int>(_segVisible->size()))
+				_segVisible->resize(index + 1, false);
+			if (index >= static_cast<int>(_segManualHide->size()))
+				_segManualHide->resize(index + 1, false);
+
+			// ── Culling: реальный Erase вне конуса. Пропуск SetLocalTransformation
+			//    НЕ убирает шейп из draw call — OCCT рисует его на старой позе,
+			//    тратя тот же draw call. Erase — единственный способ убрать.
+			//    Радиус 2.5 — габарит сегмента с запасом, чтобы не мигал на краю.
+			static const double kSegRadius = 2.5;
+			bool inView = InView(newPos.X(), newPos.Y(), newPos.Z(), 1e9, kSegRadius);
+
+			if (!inView)
+			{
+				if ((*_segVisible)[index])
+				{
+					if (!_aisContext().IsNull())
+						_aisContext()->Erase((*_snakeSegments)[index], Standard_False);
+					(*_segVisible)[index] = false;
+					// Sentinel: при возврате в конус guard провалится и применит
+					// свежую позу, а не «всплывёт» на старой
+					(*_segApplied)[index] = gp_Pnt(1e18, 1e18, 1e18);
+					_cullErased++;
+					_frameDirty++;
+				}
+				return;   // вне конуса — трансформацию не считаем
+			}
+
+			// Вернулся в конус — Display обратно
+			if (!(*_segVisible)[index])
+			{
+				if (!_aisContext().IsNull())
+					_aisContext()->Display((*_snakeSegments)[index], Standard_False);
+				(*_segVisible)[index] = true;
+				(*_segApplied)[index] = gp_Pnt(1e18, 1e18, 1e18);   // гарантированный апдейт позы
+				_cullShown++;
+				_frameDirty++;
+			}
+
+			// ── Guard: позиция не менялась — трансформацию не трогаем ──
+			// spin из guard УБРАН: общий _segAppliedSpin на все сегменты — баг
+			// (сегмент, вернувшийся с той же позицией, но с чужим spin, застывал).
 			const gp_Pnt& applied = (*_segApplied)[index];
 			if (abs(newPos.X() - applied.X()) < 1e-9 &&
 				abs(newPos.Y() - applied.Y()) < 1e-9 &&
-				abs(newPos.Z() - applied.Z()) < 1e-9 &&
-				abs(_spinAngle - _segAppliedSpin) < 1e-9)
-				return;   // позиция уже записана выше
+				abs(newPos.Z() - applied.Z()) < 1e-9)
+				return;
 
-			// Направление сегмента — на предыдущий (головной) сегмент цепочки.
-			// Сдвиг идёт от хвоста к голове, поэтому positions[index-1] уже актуален.
-			// Смотрим на ДАННЫЕ соседа, а не на его шейп: у бота перед первым
-			// видимым сегментом лежат спрятанные слоты — их позиции поддерживаются.
+			// ── Направление сегмента (на предыдущий) ──
 			if (index > 0 && index - 1 < static_cast<int>(_positions->size()))
 			{
 				gp_Vec toPrev((*_positions)[index - 1], newPos);
@@ -1103,55 +1180,15 @@ namespace Snake3DViewer
 				}
 			}
 
-			////// Куллинг: вне конуса камеры служебное состояние держим свежим,
-			////// а трансформацию не трогаем; применённое сбрасываем в sentinel —
-			////// вернувшись в кадр, сегмент мгновенно встанет в актуальную позицию.
-			////// ВРЕМЕННО: детектор призрака — заморозка видимого сегмента
-			//if (!InView(newPos.X(), newPos.Y(), newPos.Z(), 1e9))
-			//{
-			//	const gp_Pnt& applied = (*_segApplied)[index];
-			//	if (applied.X() < 1e17 && InView(applied.X(), applied.Y(), applied.Z(), 1e9))
-			//		System::Diagnostics::Trace::WriteLine(System::String::Format(
-			//			"[Призрак] слот {0} застыл видимым: applied=({1:F1},{2:F1},{3:F1})",
-			//			index, applied.X(), applied.Y(), applied.Z()));
-			//}
-			//
-			//// Куллинг: заморозка безопасна, только если ЗАСТЫВШАЯ точка — то,
-			//// что сейчас на экране, — тоже вне конуса. Проверка одной новой
-			//// позиции замораживала сегмент, видимый на старом месте: в кабине
-			//// глаз в 2 юнитах от головы, соседние сегменты меняют угловое
-			//// положение за тик на 10-15° — больше запаса конуса (70°).
-			//// Sentinel 1e18 в _segApplied безопасен: InView от него false,
-			//// поэтому только что размороженный сегмент не блокирует апдейт.
-			//// const gp_Pnt& applied = (*_segApplied)[index];
-			////if (!InView(newPos.X(), newPos.Y(), newPos.Z(), 1e9, kSegRadius) &&
-			////	!InView(applied.X(), applied.Y(), applied.Z(), 1e9, kSegRadius))
-			////	return;   // обе точки вне конуса — застывший шейп гарантированно за кадром
-
-			//// Средняя точка пути: при высокой скорости (буст) сегмент может
-			//// пролететь СКВОЗЬ конус — обе крайние точки вне кадра, а сам
-			//// отрезок пути через конус прошёл. Третья точка посередине хорды
-			//// ловит такие пролёты дёшево (одна лишняя проверка).
-			//static const double kSegRadius = 2.5;			// габаритный радиус сегмента
-			//const double midX = 0.5 * (newPos.X() + applied.X());
-			//const double midY = 0.5 * (newPos.Y() + applied.Y());
-			//const double midZ = 0.5 * (newPos.Z() + applied.Z());
-			//if (!InView(newPos.X(), newPos.Y(), newPos.Z(), 1e9, kSegRadius) &&
-			//	!InView(applied.X(), applied.Y(), applied.Z(), 1e9, kSegRadius) &&
-			//	!InView(midX, midY, midZ, 1e9, kSegRadius))
-			//	return;
-			
 			gp_Trsf trsf;
 			gp_Vec dir = (*_segmentDirs)[index];
 
 			if (index == 0 || !GetModel(1))
 			{
-				// Голова или фолбэк-сферы: только перенос
 				trsf.SetTranslation(gp_Vec((*_basePositions)[index], newPos));
 			}
 			else
 			{
-				// Хвост-модель: перенос + разворот вдоль цепочки + вращение
 				gp_Dir fwd(dir);
 				gp_Dir upRef(0, 0, 1);
 				if (std::abs(fwd.Z()) > 0.999) upRef = gp_Dir(0, 1, 0);
@@ -1159,15 +1196,10 @@ namespace Snake3DViewer
 				gp_Dir right = fwd.Crossed(upRef);
 				gp_Dir up = gp_Dir(right.Crossed(fwd));
 
-				// через один: чётные по часовой, нечётные — против
 				double ang = _spinAngle * ((index % 2 == 0) ? 1.0 : -1.0);
 				double c = cos(ang), s = sin(ang);
-				gp_Dir r2(right.X() * c - up.X() * s,
-					right.Y() * c - up.Y() * s,
-					right.Z() * c - up.Z() * s);
-				gp_Dir u2(up.X() * c + right.X() * s,
-					up.Y() * c + right.Y() * s,
-					up.Z() * c + right.Z() * s);
+				gp_Dir r2(right.X() * c - up.X() * s, right.Y() * c - up.Y() * s, right.Z() * c - up.Z() * s);
+				gp_Dir u2(up.X() * c + right.X() * s, up.Y() * c + right.Y() * s, up.Z() * c + right.Z() * s);
 
 				trsf.SetValues(
 					r2.X(), fwd.X(), u2.X(), newPos.X() - (*_basePositions)[index].X(),
@@ -1177,8 +1209,9 @@ namespace Snake3DViewer
 
 			(*_snakeSegments)[index]->SetLocalTransformation(trsf);
 			(*_segApplied)[index] = newPos;
-			_segAppliedSpin = _spinAngle;
-			_dbgTrsfSeg++; _frameDirty++;
+			_segAppliedSpin = _spinAngle;   // это поле теперь косметика для совместимости — можно удалить
+			_dbgTrsfSeg++;
+			_frameDirty++;
 		}
 
 		void MoveHead(int headIndex, double x, double y, double z)
@@ -1242,6 +1275,8 @@ namespace Snake3DViewer
 			if (!_aisContext().IsNull())
 				_aisContext()->Erase((*_snakeSegments)[index], Standard_False);
 			(*_snakeSegments)[index] = Handle(AIS_Shape)();
+			if ((size_t)index < _segVisible->size()) (*_segVisible)[index] = false;
+			// _segManualHide не сбрасываем: AddSegment выставит false при переиспользовании
 			_frameDirty++;
 		}
 
@@ -1264,6 +1299,8 @@ namespace Snake3DViewer
 			_positions->clear();
 			_segmentDirs->clear();
 			_segApplied->clear();
+			_segVisible->clear();
+			_segManualHide->clear();
 			if (!_aisContext().IsNull())
 				_aisContext()->UpdateCurrentViewer();
 			_frameDirty++;			
@@ -1411,6 +1448,17 @@ namespace Snake3DViewer
 			_aisContext()->Display(aisEdge, Standard_False);
 		}
 
+		// Статический helper вместо лямбды: в managed-классах C++/CLI лямбды
+		// запрещены (компилятор превращает их в локальный класс — это не разрешено
+		// в member-функции managed-класса). AddGridEdge добавляет одно ребро в
+		// compound-грань.
+		static void AddGridEdge(TopoDS_Compound& face, BRep_Builder& bb,
+			const gp_Pnt& p1, const gp_Pnt& p2)
+		{
+			BRepBuilderAPI_MakeEdge edge(p1, p2);
+			if (edge.IsDone()) bb.Add(face, edge.Edge());
+		}
+
 		void CreateGrid(double arenaSize, double step)
 		{
 			if (_aisContext().IsNull() || _view().IsNull()) return;
@@ -1418,26 +1466,56 @@ namespace Snake3DViewer
 			_halfExtent = arenaSize / 2.0;
 			double half = arenaSize / 2.0;
 
+			// ── 6 compound'ов вместо 588 одиночных AIS_Shape ──
+			// Раньше каждая линия — отдельный AIS_Shape (588 draw calls).
+			// Теперь 6 compound'ов (по одному на грань куба) — 6 draw calls.
+			// Grid не куллится (всегда в сцене) и составляет 82% displayed
+			// после куллинга кристаллов. Слияние даёт крупнейший выигрыш FPS.
+			//
+			// Индексы граней:
+			// 0: X = -half  (левая)
+			// 1: X = +half  (правая)
+			// 2: Y = -half  (передняя)
+			// 3: Y = +half  (задняя)
+			// 4: Z = -half  (нижняя)
+			// 5: Z = +half  (верхняя)
+			TopoDS_Compound faces[6];
+			BRep_Builder bb;
+			for (int i = 0; i < 6; ++i) bb.MakeCompound(faces[i]);
+
 			for (double s = -half; s <= half + 0.01; s += step)
 			{
-				// Z = ±half
-				AddArenaLine(gp_Pnt(s, -half, -half), gp_Pnt(s, half, -half));
-				AddArenaLine(gp_Pnt(-half, s, -half), gp_Pnt(half, s, -half));
-				AddArenaLine(gp_Pnt(s, -half, half), gp_Pnt(s, half, half));
-				AddArenaLine(gp_Pnt(-half, s, half), gp_Pnt(half, s, half));
+				// Z = ±half (пол и потолок)
+				AddGridEdge(faces[4], bb, gp_Pnt(s, -half, -half), gp_Pnt(s, half, -half));
+				AddGridEdge(faces[4], bb, gp_Pnt(-half, s, -half), gp_Pnt(half, s, -half));
+				AddGridEdge(faces[5], bb, gp_Pnt(s, -half, half), gp_Pnt(s, half, half));
+				AddGridEdge(faces[5], bb, gp_Pnt(-half, s, half), gp_Pnt(half, s, half));
 
-				// X = ±half
-				AddArenaLine(gp_Pnt(-half, s, -half), gp_Pnt(-half, s, half));
-				AddArenaLine(gp_Pnt(-half, -half, s), gp_Pnt(-half, half, s));
-				AddArenaLine(gp_Pnt(half, s, -half), gp_Pnt(half, s, half));
-				AddArenaLine(gp_Pnt(half, -half, s), gp_Pnt(half, half, s));
+				// X = ±half (левая и правая грани)
+				AddGridEdge(faces[0], bb, gp_Pnt(-half, s, -half), gp_Pnt(-half, s, half));
+				AddGridEdge(faces[0], bb, gp_Pnt(-half, -half, s), gp_Pnt(-half, half, s));
+				AddGridEdge(faces[1], bb, gp_Pnt(half, s, -half), gp_Pnt(half, s, half));
+				AddGridEdge(faces[1], bb, gp_Pnt(half, -half, s), gp_Pnt(half, half, s));
 
-				// Y = ±half (пол и потолок)
-				AddArenaLine(gp_Pnt(s, -half, -half), gp_Pnt(s, -half, half));
-				AddArenaLine(gp_Pnt(-half, -half, s), gp_Pnt(half, -half, s));
-				AddArenaLine(gp_Pnt(s, half, -half), gp_Pnt(s, half, half));
-				AddArenaLine(gp_Pnt(-half, half, s), gp_Pnt(half, half, s));
+				// Y = ±half (передняя и задняя)
+				AddGridEdge(faces[2], bb, gp_Pnt(s, -half, -half), gp_Pnt(s, -half, half));
+				AddGridEdge(faces[2], bb, gp_Pnt(-half, -half, s), gp_Pnt(half, -half, s));
+				AddGridEdge(faces[3], bb, gp_Pnt(s, half, -half), gp_Pnt(s, half, half));
+				AddGridEdge(faces[3], bb, gp_Pnt(-half, half, s), gp_Pnt(half, half, s));
 			}
+
+			// 6 AIS_Shape, по одному на грань. SetDisplayMode(0) — wireframe,
+			// как у одиночных линий. Цвет — тот же BLUEVIOLET.
+			for (int i = 0; i < 6; ++i)
+			{
+				Handle(AIS_Shape) ais = new AIS_Shape(faces[i]);
+				ais->SetDisplayMode(0);
+				ais->SetColor(Quantity_Color(Quantity_NOC_BLUEVIOLET));
+				_frameDirty++;
+				_aisContext()->Display(ais, Standard_False);
+				_grid->push_back(ais);
+			}
+			_aisContext()->UpdateCurrentViewer();
 		}
 
 		// Показать/спрятать стены (клавиша T). Сам TopoDS_Shape стен
@@ -1660,6 +1738,8 @@ namespace Snake3DViewer
 			_frameDirty++;
 			_crystalHalos->clear();
 			_crystals->clear();
+			_crystalsVisible->clear();
+			_crystalHalosVisible->clear();
 		}
 
 		void AddCrystalAt(int index, double x, double y, double z, double radius)
@@ -1686,6 +1766,8 @@ namespace Snake3DViewer
 			if (index >= (int)_crystalBase->size()) _crystalBase->resize(index + 1, gp_Pnt(0, 0, 0));
 			(*_crystals)[index] = aisShape;
 			(*_crystalBase)[index] = center;
+			if (index >= (int)_crystalsVisible->size()) _crystalsVisible->resize(index + 1, false);
+			(*_crystalsVisible)[index] = true;
 
 			// Малый ореол вокруг кристалла: обозначает «съедобность».
 			// Два круга, радиус чуть меньше высоты кристалла.
@@ -1715,6 +1797,8 @@ namespace Snake3DViewer
 			haloShape->SetColor(Quantity_Color(1.00, 0.72, 0.20, Quantity_TOC_RGB)); // янтарный
 			if (index >= (int)_crystalHalos->size()) _crystalHalos->resize(index + 1);
 			(*_crystalHalos)[index] = haloShape;
+			if (index >= (int)_crystalHalosVisible->size()) _crystalHalosVisible->resize(index + 1, false);
+			(*_crystalHalosVisible)[index] = true;
 			
 			// Стартовая позиция обоих объектов — до первого кадра не висят в нуле
 			gp_Trsf trans;
@@ -1742,6 +1826,10 @@ namespace Snake3DViewer
 				_aisContext()->Erase((*_crystalHalos)[index], Standard_False);
 			if (index < (int)_crystalHalos->size())
 				_crystalHalos->erase(_crystalHalos->begin() + index);
+			if (index < (int)_crystalsVisible->size())
+				_crystalsVisible->erase(_crystalsVisible->begin() + index);
+			if (index < (int)_crystalHalosVisible->size())
+				_crystalHalosVisible->erase(_crystalHalosVisible->begin() + index);
 			_frameDirty++;
 		}
 
@@ -1798,12 +1886,47 @@ namespace Snake3DViewer
 			for (size_t i = 0; i < _crystals->size(); ++i)
 			{
 				if ((*_crystals)[i].IsNull()) continue;
-				if ((int)(i % chunkCount) != spinChunk) continue;
 
 				gp_Pnt pos = (*_crystalBase)[i];
 
-				// Спящий кристалл (вне конуса камеры): матрицу не трогаем.
-				// Проснувшись, подхватит текущий _spinAngle — отставание максимум кадр.
+				// ── Culling с гистерезисом: 45 — показать, 60 — скрыть ──
+				// Между 45 и 60 не меняем состояние — не мигает на краю.
+				// InView(pos, radius, margin): margin — «запас» конуса в юнитах.
+				bool isVisible = i < _crystalsVisible->size() && (*_crystalsVisible)[i];
+				bool inNear = InView(pos.X(), pos.Y(), pos.Z(), 45.0, kCrystalRadius);
+				bool inFar = !InView(pos.X(), pos.Y(), pos.Z(), 60.0, kCrystalRadius);
+
+				if (isVisible && inFar)
+				{
+					if (!_aisContext().IsNull())
+					{
+						_aisContext()->Erase((*_crystals)[i], Standard_False);
+						if (i < _crystalHalos->size() && !(*_crystalHalos)[i].IsNull())
+							_aisContext()->Erase((*_crystalHalos)[i], Standard_False);
+					}
+					(*_crystalsVisible)[i] = false;
+					if (i < _crystalHalosVisible->size()) (*_crystalHalosVisible)[i] = false;
+					_frameDirty++;
+					continue;   // скрытый — трансформацию не считаем
+				}
+
+				if (!isVisible && inNear)
+				{
+					if (!_aisContext().IsNull())
+					{
+						_aisContext()->Display((*_crystals)[i], Standard_False);
+						if (i < _crystalHalos->size() && !(*_crystalHalos)[i].IsNull())
+							_aisContext()->Display((*_crystalHalos)[i], Standard_False);
+					}
+					(*_crystalsVisible)[i] = true;
+					if (i < _crystalHalosVisible->size()) (*_crystalHalosVisible)[i] = true;
+					_frameDirty++;
+					// Не continue — сейчас применим трансформацию с актуальной позой
+				}
+
+				if (!(*_crystalsVisible)[i]) continue;   // всё ещё скрыт — не двигаем
+
+				if ((int)(i % chunkCount) != spinChunk) continue;
 				if (!InView(pos.X(), pos.Y(), pos.Z(), 50.0, kCrystalRadius)) continue;
 
 				//Метод SetValues принимает матрицу по строкам.
@@ -1919,7 +2042,36 @@ namespace Snake3DViewer
 				if (i < _weaponShells->size() && !(*_weaponShells)[i].IsNull())
 					(*_weaponShells)[i]->SetLocalTransformation(trsf);
 				_dbgTrsfOther++; _frameDirty++;
-			}			
+			}
+
+			// ── Culling мин : статичны, только Erase / Display по конусу ──
+			// Мины не двигаются в UpdateCrystalOrientations — позиция в _mineBase.
+			// Радиус 1.5 — габарит мины с запасом.
+			static const double kMineRadius = 1.5;
+			for (size_t i = 0; i < _mines->size(); ++i)
+			{
+				if ((*_mines)[i].IsNull()) continue;
+
+				gp_Pnt pos = (*_mineBase)[i];
+				bool isVisible = i < _minesVisible->size() && (*_minesVisible)[i];
+				bool inNear = InView(pos.X(), pos.Y(), pos.Z(), 45.0, kMineRadius);
+				bool inFar = !InView(pos.X(), pos.Y(), pos.Z(), 60.0, kMineRadius);
+
+				if (isVisible && inFar)
+				{
+					if (!_aisContext().IsNull())
+						_aisContext()->Erase((*_mines)[i], Standard_False);
+					(*_minesVisible)[i] = false;
+					_frameDirty++;
+				}
+				else if (!isVisible && inNear)
+				{
+					if (!_aisContext().IsNull())
+						_aisContext()->Display((*_mines)[i], Standard_False);
+					(*_minesVisible)[i] = true;
+					_frameDirty++;
+				}
+			}
 		}
 
 		void UpdateSpin(double dt)
@@ -2486,6 +2638,8 @@ namespace Snake3DViewer
 				_mineFree->push_back((*_mines)[index]);   // шейп жив — в пул
 			}
 			_mines->erase(_mines->begin() + index);
+			if (index < (int)_minesVisible->size())
+				_minesVisible->erase(_minesVisible->begin() + index);
 			if (index < (int)_mineBase->size())
 				_mineBase->erase(_mineBase->begin() + index);
 			_frameDirty++;
@@ -2501,6 +2655,7 @@ namespace Snake3DViewer
 					_mineFree->push_back(m);   // тоже в пул
 				}
 			_mines->clear();
+			_minesVisible->clear();
 			_mineBase->clear();
 			_frameDirty++;
 		}
@@ -2542,8 +2697,10 @@ namespace Snake3DViewer
 
 			if (index >= (int)_mines->size())    _mines->resize(index + 1);
 			if (index >= (int)_mineBase->size()) _mineBase->resize(index + 1, gp_Pnt(0, 0, 0));
+			if (index >= (int)_minesVisible->size())  _minesVisible->resize(index + 1, false);
 			(*_mines)[index] = aisShape;
 			(*_mineBase)[index] = center;
+			(*_minesVisible)[index] = true;
 
 			gp_Trsf trans;
 			trans.SetTranslation(gp_Vec(gp_Pnt(0, 0, 0), center));
@@ -4500,6 +4657,21 @@ namespace Snake3DViewer
 			}
 			System::Diagnostics::Trace::WriteLine(System::String::Format(
 				"[Aspects] всего: {0}", dumped));
+		}
+
+		void LogCullStats()
+		{
+			long now = Environment::TickCount64;
+			if (_cullLastMs == 0) { _cullLastMs = now; return; }
+			if (now - _cullLastMs < 1000) return;
+			_cullLastMs = now;
+			int real = 0;
+			for (auto h : *_snakeSegments) if (!h.IsNull()) real++;
+			System::Diagnostics::Trace::WriteLine(
+				System::String::Format("[Cull] Erase={0} | Display={1} | реальных={2} (вектор={3})",
+					_cullErased, _cullShown, real, (int)_segVisible->size()));
+			_cullErased = 0;
+			_cullShown = 0;
 		}
 
 		// ═══════════════════════════════════════════════════════════════

@@ -85,7 +85,20 @@ namespace Snake3D
         // FIX NET-BIG: сборщик снапшотных чанков
         private readonly Snake3D.Net.SnapshotAssembler _snapAssembler = new();
 
+        // FIX FREEZE-2: фоновый keepalive-рассыльщик. WPF-цикл тормозит при
+        // свёрнутом окне — DispatcherTimer молчит, релей закрывает комнату
+        // по таймауту. UI-поток только ОБНОВЛЯЕТ последний снапшот, отправку
+        // держит фоновый таймер: пока LogicTick жив — он шлёт по своему
+        // графику, таймер дублирует раз в 300 мс; при зависании UI — таймер
+        // повторяет последний снапшот, поток не встаёт
+        private System.Threading.Timer? _snapSendTimer;
+        private byte[]? _lastSnapshotBytes;
+        private long _lastSendMs;
+
+        private int _lastSnapTick;      // FIX FREEZE-2: тик последнего снапшота — для чанков keepalive
+
         private bool _netL, _netR, _netU, _netD;
+        private DateTime _lastNetKeyRefresh;
         private bool _netTapTurn;
 
         private bool _netGuest;
@@ -97,10 +110,18 @@ namespace Snake3D
 
         private GameOptions? _hostOptions;
 
+        // FIX SHIPCFG-IDEMPOTENT: последний применённый конфиг — повторные
+        // пакеты раз в секунду не перестраивают части заново
+        private Dictionary<int, int>? _lastShipsApplied;
+
+        private GameOptions? _lastOpts; 
+
         // FIX FREEZE: логический тик хоста живёт на таймере диспетчера, а не в
         // рендер-цикле: рендер WPF останавливается при свёрнутом окне, и хост
         // замирал — гость фиксировал 13–17 с тишины, затем релей рвал комнату
         private DispatcherTimer? _logicTimer;
+
+        private double _redrawEma;
 
         public SnakeView(bool netGuest = false)
         {
@@ -286,7 +307,7 @@ namespace Snake3D
             if (netGuest)
             {
                 _viewport.Proxy!.SetBackgroundColor(2, 2, 5);
-                _viewport.Proxy!.SetViewMode(0);
+                _viewport.Proxy!.SetViewMode(1);
 
                 _game.BuildSceneForGuest();
                 _game.ApplyOptions(opt);
@@ -442,8 +463,6 @@ namespace Snake3D
                 _game.Reset();
             }
 
-            _hud?.UpdateHealth(GameConfig.Health.MaxHits, GameConfig.Health.MaxHits);
-
             // Прицел: строим геометрию заранее, чтобы первый выстрел
             // не платил за сборку кольца. Включение — только при зарядах.
             _viewport.Proxy!.SetCrosshair(false, 0, 0, 0, GameConfig.Weapon.ProjectileRadius * 2.5);
@@ -476,11 +495,44 @@ namespace Snake3D
             //_lastFrameTime = DateTime.UtcNow;
             CompositionTarget.Rendering += OnFrame;
 
-            // FIX FREEZE: тики и рассылка снапшотов — по таймеру диспетчера,
-            // работает и при свёрнутом окне хоста
-            _logicTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(30) };
+            // Интервал таймера = фактический период логики игры. 
+            // Раньше: 50 мс хардкодом при LogicInterval=65 — аккумулятор получал 50,
+            // тик ждал 65, чередование «1–2 вызова на тик» с джиттером ±50 мс.
+            // Теперь: таймер = LogicInterval → ровно 1 тик на вызов, снапшоты идут
+            // стабильно каждые 65 мс, [Miss] пропущено тиков → 0.
+            double li = _game?.LogicInterval ?? 0.05;
+            _logicTimer = new DispatcherTimer(DispatcherPriority.Send)
+            {
+                Interval = TimeSpan.FromMilliseconds(li * 1000.0)
+            };
             _logicTimer.Tick += LogicTick;
             _logicTimer.Start();
+
+            // FIX FREEZE-2: запуск фонового рассыльщика (см. поле выше)
+            _snapSendTimer?.Dispose();
+            _snapSendTimer = new System.Threading.Timer(_ =>
+            {
+                try
+                {
+                    var bytes = _lastSnapshotBytes;
+                    if (bytes == null) return;
+                    long now = Environment.TickCount64;
+                    if (now - _lastSendMs < 300) return;   // UI жив — LogicTick шлёт сам
+
+                    // FIX: большой снапшот тоже годится для keepalive — режем
+                    // чанками того же тика, сборщик гостя их понимает
+                    if (bytes.Length <= NetSnapshot.MaxDatagram)
+                        BroadcastBytes(bytes);
+                    else
+                        foreach (var chunk in _snapAssembler.Split(_lastSnapTick, bytes))
+                            BroadcastBytes(chunk);
+                    _lastSendMs = now;                    
+                }
+                catch (Exception ex)
+                {
+                    System.Diagnostics.Trace.WriteLine($"[Net→] keepalive: {ex.GetType().Name}: {ex.Message}");
+                }
+            }, null, 300, 300);
 
             // 8. HUD-оверлей
             _hud = new HudOverlay();
@@ -490,6 +542,7 @@ namespace Snake3D
             LocationChanged += (s, e) => UpdateHudPlacement();
             SizeChanged += (s, e) => UpdateHudPlacement();
             Closed += (s, ev) => { _hud?.Close(); _hud = null; };
+            _hud?.UpdateHealth(GameConfig.Health.MaxHits, GameConfig.Health.MaxHits);
         }
 
         // FIX FREEZE: логический тик хоста — не зависит от рендер-цикла.
@@ -499,64 +552,185 @@ namespace Snake3D
         {
             if (_game == null) return;
 
-            var now = _frameClock.Elapsed;
-            double dt = (now - _lastElapsed).TotalSeconds;
-            _lastElapsed = now;
+            //// Один тик логики 20 Гц на каждый вызов таймера.
+            //// Джиттер таймера больше не размазывается по аккумулятору —
+            //// тики идут ровно каждые 50 мс.
+            //const double FIXED_DT = 0.05;
+            //_game.Frame(FIXED_DT);
 
-            // ограничитель: после сна системы не даём гигантский скачок
-            if (dt > 0.5) dt = 0.5;
+            //var now = _frameClock.Elapsed;
+            //double dt = (now - _lastElapsed).TotalSeconds;
+            //_lastElapsed = now;
 
-            _game.Frame(dt);
+
+            double dt = _game.LogicInterval;
+            _game.Frame(dt);                
 
             // ── NET ── рассылка состояния — ровно один снапшот на логический тик
+            // FIX: снапшот уходит только когда Update() его пометил, метится номером
+            // того самого тика: содержимое и метка совпадают всегда
             if (NetSession.Role != NetRole.Host || NetSession.Client == null || !_game.SnapshotReady)
                 return;
 
             _game.SnapshotReady = false;
             _snapTick = _game.LogicTick;
 
+            // FIX CRYSTAL-DELTA: обновляем реестр кристаллов ДО сборки снапшота —
+            // WriteCrystals читает реестр, а не Snap.Crystals
+            NetSnapshot.SyncCrystals(_game.Crystals);
+
+            // FIX SHIPCFG: конфиг кораблей рассылаем периодически — потеря разового
+            // пакета больше не оставляет гостя без корабля до перезахода.
+            // Раз в 15 тиков ≈ 1 с; пакет — десятки байт, шум на фоне снапшота
+            if (_snapTick % 15 == 0 && _hostOptions != null)
+            {
+                SendNetShipConfig();
+                SendNetOptions(_hostOptions);   // фактический объект настроек партии
+            }
+
+            // FIX NET-ONE: снапшот собирается в Snap и кодируется одним пакетом.
+            // Если не влез в датаграмму — прежний чанк-фолбэк
+            var snap = BuildSnap(_snapTick);
             var w = new LiteNetLib.Utils.NetDataWriter();
-            NetSnapshot.Write(w, _game, _snapTick);
-            byte[] snapshotBytes = w.CopyData();
+            NetSnapshot.Write(w, snap);
+            byte[] bytes = w.CopyData();
+
+            _lastSnapshotBytes = bytes;     // FIX FREEZE-2: последняя сборка — для keepalive
+            _lastSnapTick = _snapTick;
+            _lastSendMs = Environment.TickCount64;
 
             // FIX NET-BIG: снапшот — НЕ надёжный пакет (ReliableOrdered тормозит
             // очередь на ретрансмиссиях — это был рывок). Но Unreliable не дробит
             // пакеты больше ~1023 байт и бросает TooBigPacketException. Отсюда:
-            // короткий снапшот уходит как раньше, длинный — чанками
+            // короткий снапшот уходит одним пакетом, длинный — чанками
             try
             {
-                if (snapshotBytes.Length <= 1000)
-                {
-                    // быстрый путь: без изменений
-                    NetSession.Client.Broadcast(w, DeliveryMethod.Unreliable);
-                }
+                if (bytes.Length <= NetSnapshot.MaxDatagram)
+                    BroadcastBytes(bytes);
                 else
-                {
-                    foreach (var chunk in SnapshotChunker.Split(_snapTick, snapshotBytes))
-                    {
-                        var cw = new LiteNetLib.Utils.NetDataWriter();
-                        cw.Put(chunk);
-                        NetSession.Client.Broadcast(cw, DeliveryMethod.Unreliable);
-                    }
-                }
+                    foreach (var chunk in _snapAssembler.Split(_snapTick, bytes))
+                        BroadcastBytes(chunk);
             }
             catch (Exception ex)
             {
                 System.Diagnostics.Trace.WriteLine($"[Net→] send failed: {ex.GetType().Name}: {ex.Message}");
             }
 
-            System.Diagnostics.Trace.WriteLine($"[Net→] снапшот {_snapTick}, байт={snapshotBytes.Length}" +
-                (snapshotBytes.Length > 900 ? $" → чанков {SnapshotChunker.Split(_snapTick, snapshotBytes).Count}" : ""));
+            System.Diagnostics.Trace.WriteLine($"[Net→] снапшот {_snapTick}, байт={bytes.Length}" +
+                (bytes.Length > NetSnapshot.MaxDatagram ? " → чанки" : " + дубль"));
 
-            // FIX DIAG: потери и RTT по статистике LiteNetLib — раз в 30 тиков
-            if (_snapTick % 30 == 0)
+            //// FIX DIAG: потери и RTT по статистике LiteNetLib — раз в 30 тиков
+            //if (_snapTick % 30 == 0)
+            //{
+            //    var st = NetSession.Client?.RawManager?.Statistics;
+            //    if (st != null)
+            //        System.Diagnostics.Trace.WriteLine(
+            //            $"[Net→] loss={st.PacketLossPercent:F1}% " +
+            //            $"послано={st.PacketsSent} потеряно={st.PacketLoss}");
+            //}
+        }
+
+        private static void BroadcastBytes(byte[] data)
+        {
+            var w = new LiteNetLib.Utils.NetDataWriter();
+            w.Put(data);
+            NetSession.Client?.Broadcast(w, LiteNetLib.DeliveryMethod.Unreliable);
+        }
+
+        private static double[] Flatten(IReadOnlyList<Point3D> pts)
+        {
+            var a = new double[pts.Count * 3];
+            for (int i = 0; i < pts.Count; i++)
+            { a[i * 3] = pts[i].X; a[i * 3 + 1] = pts[i].Y; a[i * 3 + 2] = pts[i].Z; }
+            return a;
+        }
+
+        // FIX NET-ONE: сбор снапшота v3 из состояния игры. Кодирует
+        // NetSnapshot.Write, читает SnakeGameShadow.Apply — третья сторона
+        private NetSnapshot.Snap BuildSnap(int tick)
+        {
+            var g = _game!;
+            var s = new NetSnapshot.Snap
             {
-                var st = NetSession.Client?.RawManager?.Statistics;
-                if (st != null)
-                    System.Diagnostics.Trace.WriteLine(
-                        $"[Net→] loss={st.PacketLossPercent:F1}% " +
-                        $"послано={st.PacketsSent} потеряно={st.PacketLoss}");
+                Tick = tick,
+                PeriodMs = (float)g.LogicInterval,
+                RotMod = 3
+            };
+
+            // ── игрок-хост ──
+            s.HostSegsXYZ = Flatten(g.PlayerSegments);
+            s.HostPX = g.Head.X; s.HostPY = g.Head.Y; s.HostPZ = g.Head.Z;
+            s.HostFX = g.Forward.X; s.HostFY = g.Forward.Y; s.HostFZ = g.Forward.Z;
+            s.HostUX = g.Up.X; s.HostUY = g.Up.Y; s.HostUZ = g.Up.Z;
+            s.HostShield = g.ProtectionActive;
+            s.HostBoost = g.BoostActive;
+            s.HostHealth = (int)g.Health;
+            s.HostScore = (int)g.Score;
+            s.HostAmmo = (int)g.Ammo;
+
+            // ── боты. FIX NET-ONE: ForceFull — свой бот гостя (сид 1..N →
+            // ид 0..N-1, как в OnNetInput: botIdx = seat - 1). Этим телом гость
+            // управляет — его положение должно доезжать каждый тик, экономить
+            // на нём нельзя. ИИ-боты идут по ротации: треть за тик
+            int guestBots = NetSession.Client?.GuestCount ?? 0;
+            foreach (var b in g.Bots)
+            {
+                var nb = new NetSnapshot.Bot
+                {
+                    Id = b.Id,
+                    Alive = b.IsAlive,
+                    ForceFull = b.Id < guestBots
+                };
+                if (b.IsAlive)
+                {
+                    nb.SegsXYZ = Flatten(b.Segments);
+                    nb.FX = b.Forward.X; nb.FY = b.Forward.Y; nb.FZ = b.Forward.Z;
+                    nb.UX = b.Up.X; nb.UY = b.Up.Y; nb.UZ = b.Up.Z;
+                    nb.Shield = b.ShieldActive;
+                    nb.Boost = b.BoostActive;
+                    nb.Health = (int)b.Health;
+                    nb.Score = (int)b.Score;
+                    nb.Ammo = (int)b.Ammo;
+                }
+                s.Bots.Add(nb);
             }
+
+            // ── списки арены: TrackList решает «менялся/не менялся» сам,
+            // включая 3 тика повтора после изменения — переживание потери
+            s.Crystals = NetSnapshot.TrackList("crystals", g.Crystals);
+            s.Mines = NetSnapshot.TrackList("mines", g.Mines);
+            s.Supers = NetSnapshot.TrackList("supers", g.SuperCrystals);
+            s.Shields = NetSnapshot.TrackList("shields", g.Shields);
+            s.Boosts = NetSnapshot.TrackList("boosts", g.Boosts);
+            s.Weapons = NetSnapshot.TrackList("weapons", g.WeaponPickups);
+
+            // ── снаряды: через публичные доступы, как в старом Write ──
+            int pc = g.ProjectileCount;
+            var pp = new double[pc * 3];
+            var pd = new double[pc * 3];
+            for (int i = 0; i < pc; i++)
+            {
+                var pos = g.GetProjectilePos(i);
+                var dir = g.GetProjectileDir(i);
+                pp[i * 3] = pos.X; pp[i * 3 + 1] = pos.Y; pp[i * 3 + 2] = pos.Z;
+                pd[i * 3] = dir.X; pd[i * 3 + 1] = dir.Y; pd[i * 3 + 2] = dir.Z;
+            }
+            s.ProjPosXYZ = pp;
+            s.ProjDirXYZ = pd;
+
+            // ── лабиринт: только изменившиеся точки пути ──
+            s.LabOpen = g.LabOpen;
+            if (g.LabOpen) s.LabPts = NetSnapshot.TrackList("labpath", g.LabPath);
+
+            // ── выстрелы за тик: выгружаем пачку из накопителя ──
+            foreach (var a in NetSnapshot.DrainAttacks())
+            {
+                s.AtkSeat.Add(a.VictimSeat);
+                s.AtkDirXYZ.Add(a.Dir.X); s.AtkDirXYZ.Add(a.Dir.Y); s.AtkDirXYZ.Add(a.Dir.Z);
+                s.AtkPosXYZ.Add(a.From.X); s.AtkPosXYZ.Add(a.From.Y); s.AtkPosXYZ.Add(a.From.Z);
+            }
+
+            return s;
         }
 
         private void SetupNetHostScene()
@@ -989,6 +1163,35 @@ namespace Snake3D
                     System.Diagnostics.Trace.WriteLine("[Shadow] ошибка TickRender: " + ex);
                 }
 
+                // FIX INPUT-KEEPALIVE v2: каждые 50 мс шлём ПОЛНОЕ состояние всех 4 клавиш —
+                // и нажатые, и отпущенные. Потерянный UP-пакет самовосстанавливается
+                // следующим keepalive через 50 мс (было 250 мс + ожидание нового нажатия).
+                // Расход: 4 × 20 Гц × 2 байта = 160 байт/сек — шум на фоне снапшота.
+                // Именно это убирает «залипание руля»: гость в сети, но один ReleaseFlag
+                // терялся — и бот крутился вечно, потому что UP не дублировался.
+                if ((DateTime.UtcNow - _lastNetKeyRefresh).TotalMilliseconds >= 50)
+                {
+                    _lastNetKeyRefresh = DateTime.UtcNow;
+                    var c = NetSession.Client;
+                    if (c != null)
+                    {
+                        // Битовая OR двух byte даёт int. В const-выражении компилятор
+                        // применяет narrowing к byte — но в тернарнике с runtime-условием
+                        // (_netL) common type становится int, SendInput(byte) не принимает.
+                        // Явный каст в byte возвращает нужный тип.
+                        const byte RelLeft = (byte)(InputCode.ReleaseFlag | InputCode.Left);
+                        const byte RelRight = (byte)(InputCode.ReleaseFlag | InputCode.Right);
+                        const byte RelUp = (byte)(InputCode.ReleaseFlag | InputCode.Up);
+                        const byte RelDown = (byte)(InputCode.ReleaseFlag | InputCode.Down);
+
+                        c.SendInput(_netL ? InputCode.Left : RelLeft);
+                        c.SendInput(_netR ? InputCode.Right : RelRight);
+                        c.SendInput(_netU ? InputCode.Up : RelUp);
+                        c.SendInput(_netD ? InputCode.Down : RelDown);
+                    }
+                }
+
+
                 // ПУНКТ 2: HUD гостя — данные из снапшота, тот же тик ~30 мс, что у хоста
                 if ((DateTime.UtcNow - _lastHudUpdate).TotalMilliseconds >= 30 && _shadow != null)
                 {
@@ -1067,7 +1270,13 @@ namespace Snake3D
                     }
                 }
 
-                _viewport?.Proxy?.Redraw();   // раз в кадр, а не 20 раз в секунду из Apply
+                var swRedraw = System.Diagnostics.Stopwatch.StartNew();
+                _viewport?.Proxy?.Redraw();
+                try { _viewport?.Proxy?.LogCullStats(); } catch { }
+                swRedraw.Stop();
+                _redrawEma = _redrawEma <= 0 ? swRedraw.Elapsed.TotalMilliseconds
+                                             : _redrawEma * 0.9 + swRedraw.Elapsed.TotalMilliseconds * 0.1;
+
                 _onFrameWatch.Stop();
                 return;
             }
@@ -1315,6 +1524,7 @@ namespace Snake3D
             // FIX FREEZE: таймер тиков останавливаем вместе с окном
             _logicTimer?.Stop();
             _logicTimer = null;
+            _snapSendTimer?.Dispose();
 
             // ── NET ── снятие подписок
             if (NetSession.Client != null)
@@ -1354,41 +1564,39 @@ namespace Snake3D
         {
             if (_game == null) return new Point3D(0, 0, 0);
             var f = _game.Forward;
-            double d = f.Length < 1e-9
-                ? GameConfig.Weapon.AimDistance
-                : GameConfig.Weapon.AimDistance;
+            double d = GameConfig.Weapon.AimDistance;               
             return new Point3D(
                 _game.Head.X + f.X * d,
                 _game.Head.Y + f.Y * d,
                 _game.Head.Z + f.Z * d);
         }
 
-        // ── NET ── гостевая сцена: сетка/арена, тень слушает снапшоты и рисует мир хоста
-        private void SetupGuestScene()
-        {
-            double arena = 120.0;
-            double grid = 2.5;
-            _viewport!.InitializeGameScene(arena, grid);
+        //// ── NET ── гостевая сцена: сетка/арена, тень слушает снапшоты и рисует мир хоста
+        //private void SetupGuestScene()GameConfig.Weapon.AimDistance;
+        //{
+        //    double arena = 120.0;
+        //    double grid = 2.5;
+        //    _viewport!.InitializeGameScene(arena, grid);
 
-            _shadow = new SnakeGameShadow(_viewport.Proxy!, NetSession.MySeat, new SnakeGameShadow.Tuning
-            {
-                SegmentRadius = GameConfig.SegmentRadius,
-                CrystalRadius = GameConfig.FoodRadius,
-                SuperRadius = GameConfig.SuperCrystalRadius,
-                ShellRadius = 2.0,
-                PickupSize = 1.0,
-                ProjectileSize = GameConfig.Weapon.ProjectileSize
-            });
+        //    _shadow = new SnakeGameShadow(_viewport.Proxy!, NetSession.MySeat, new SnakeGameShadow.Tuning
+        //    {
+        //        SegmentRadius = GameConfig.SegmentRadius,
+        //        CrystalRadius = GameConfig.FoodRadius,
+        //        SuperRadius = GameConfig.SuperCrystalRadius,
+        //        ShellRadius = 2.0,
+        //        PickupSize = 1.0,
+        //        ProjectileSize = GameConfig.Weapon.ProjectileSize
+        //    });
 
-            if (NetSession.Client != null)
-            {
-                NetSession.Client.SnapshotReceived += OnSnapshotReceived;
-                NetSession.Client.RoomClosed += OnRoomClosed;
-            }
+        //    if (NetSession.Client != null)
+        //    {
+        //        NetSession.Client.SnapshotReceived += OnSnapshotReceived;
+        //        NetSession.Client.RoomClosed += OnRoomClosed;
+        //    }
 
-            StatusText.Text = "Сеть: ждём игру хоста";
-            PreviewKeyDown += SnakeView_PreviewKeyDown;
-        }
+        //    StatusText.Text = "Сеть: ждём игру хоста";
+        //    PreviewKeyDown += SnakeView_PreviewKeyDown;
+        //}
 
         // ── NET ── приём снапшотов: коалесценция + честное время прихода
         private bool _applyPending;
@@ -1400,7 +1608,7 @@ namespace Snake3D
             // FIX: reader живёт только внутри колбэка, снимаем копию сразу.
             // Время прихода фиксируем ЗДЕСЬ, а не в Apply на диспетчере
             byte[] copy = reader.GetRemainingBytes();
-            long arrivalMs = Environment.TickCount64;
+            long arrivalMs = Environment.TickCount64;            
 
             // FIX v5: датчик доставки — если между пакетами пауза больше 200 мс,
             // печатаем её. Так увидим, релей это или коалесценция на нашей стороне
@@ -1423,19 +1631,15 @@ namespace Snake3D
             _pendingData = copy;
             _pendingArrival = arrivalMs;
 
-            Dispatcher.BeginInvoke(new Action(() =>
+            var copyBytes = copy;
+            var copyArrival = arrivalMs;
+            Dispatcher.BeginInvoke(DispatcherPriority.Send, new Action(() =>
             {
-                var data = _pendingData;
-                long arrival = _pendingArrival;
-                _pendingData = null;
+                try { _shadow?.Apply(copyBytes, copyArrival); }
+                catch (Exception ex) { System.Diagnostics.Trace.WriteLine("[Shadow] Apply: " + ex); }
                 _applyPending = false;
-                if (data == null) return;
-                try { _shadow?.Apply(data, arrival); }
-                catch (Exception ex)
-                {
-                    System.Diagnostics.Trace.WriteLine("[Net] ошибка Apply: " + ex.Message);
-                }
             }));
+            _applyPending = true;
         }
 
         // ── NET ── хост принял ввод гостя → команда его боту
@@ -1476,6 +1680,18 @@ namespace Snake3D
         // в блоки ботов и регистрирует их на сцене
         private void OnShipConfig(Dictionary<int, int> ships)
         {
+            // FIX SHIPCFG-IDEMPOTENT: конфиг не менялся — выходим,
+            // [AddShipPart] и redraw не выполняются
+            if (_lastShipsApplied != null && _lastShipsApplied.Count == ships.Count)
+            {
+                bool same = true;
+                foreach (var kv in ships)
+                    if (!_lastShipsApplied.TryGetValue(kv.Key, out var v) || v != kv.Value)
+                    { same = false; break; }
+                if (same) return;
+            }
+            _lastShipsApplied = new Dictionary<int, int>(ships);
+
             _seatShips.Clear();
             foreach (var kv in ships) _seatShips[kv.Key] = kv.Value;
             System.Diagnostics.Trace.WriteLine(
@@ -1530,6 +1746,21 @@ namespace Snake3D
                 if (opt.ArenaSize < 60 || opt.ArenaSize > 400) opt.ArenaSize = 120.0;
                 if (opt.GridStep < 1.0 || opt.GridStep > 10.0) opt.GridStep = 2.5;
                 if (opt.Speed <= 0) opt.Speed = 1.0;
+
+                // FIX OPTS-IDEMPOTENT: пакет идёт раз в секунду — набор полей,
+                // совпадающий с уже применённым, пропускаем, сцену не трогаем
+                if (_lastOpts != null &&
+                    _lastOpts.Mode == opt.Mode &&
+                    _lastOpts.ArenaSize == opt.ArenaSize &&
+                    _lastOpts.GridStep == opt.GridStep &&
+                    _lastOpts.Speed == opt.Speed &&
+                    _lastOpts.CrystalCount == opt.CrystalCount &&
+                    _lastOpts.MinesCount == opt.MinesCount &&
+                    _lastOpts.BotCount == opt.BotCount &&
+                    _lastOpts.WallsOn == opt.WallsOn &&
+                    _lastOpts.Difficulty == opt.Difficulty)
+                    return;
+                _lastOpts = opt;
 
                 System.Diagnostics.Trace.WriteLine(
                     $"[Net] OPTS: режим={opt.Mode}, арена={opt.ArenaSize}, сетка={opt.GridStep}");

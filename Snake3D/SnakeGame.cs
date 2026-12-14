@@ -298,6 +298,7 @@ namespace Snake3D
         // и гость дёргается на каждом стыке
         private int _logicTickCounter;
         public int LogicTick => _logicTickCounter;          // монотонный, НЕ сбрасывать в Reset
+
         private bool _snapshotReady;
         public bool SnapshotReady { get => _snapshotReady; set => _snapshotReady = value; }
 
@@ -387,7 +388,9 @@ namespace Snake3D
 
         // ── NET ── состояние клавиш гостей: время нажатия каждой оси,
         // чтобы на отпускании отличить тап от удержания (как у игрока)
-        private class GuestKeys { public DateTime? L, R, U, D; }
+        private class GuestKeys { public DateTime? L, R, U, D; 
+                                  public DateTime? LSeen, RSeen, USeen, DSeen; }
+
         private readonly Dictionary<int, GuestKeys> _guestKeys = new();
         // Личный режим тапа каждого гостя: seat → вкл/выкл.
         // Нет записи — берём дефолт хоста TapTurnEnabled
@@ -1027,10 +1030,10 @@ namespace Snake3D
             DateTime now = DateTime.UtcNow;
             switch (code)
             {
-                case InputCode.Left: k.L ??= now; break;
-                case InputCode.Right: k.R ??= now; break;
-                case InputCode.Up: k.U ??= now; break;
-                case InputCode.Down: k.D ??= now; break;
+                case InputCode.Left: if (k.L == null) k.L = now; k.LSeen = now; break;
+                case InputCode.Right: if (k.R == null) k.R = now; k.RSeen = now; break;
+                case InputCode.Up: if (k.U == null) k.U = now; k.USeen = now; break;
+                case InputCode.Down: if (k.D == null) k.D = now; k.DSeen = now; break;
             }
 
             // FIX INPUT: бот мёртв — ввод копится в k, применится после респауна
@@ -1089,6 +1092,51 @@ namespace Snake3D
             else if (k.U != null) bot.NetPitchRate = +TurnSpeedRadPerSecond;
             else if (k.D != null) bot.NetPitchRate = -TurnSpeedRadPerSecond;
             else bot.NetPitchRate = 0;
+        }
+
+        // FIX STUCK-KEYS: 50-мс keepalive в норме дублирует и PRESS, и RELEASE —
+        // отпущенная клавиша доходит максимум за 50 мс. Эта страховка работает
+        // только на случай полного молчания гостя (обрыв, краш процесса):
+        // если ни одного PRESS от гостя не приходило > 400 мс — считаем, что все
+        // его клавиши протухли, иначе бот-игрок крутится в одну сторону вечно.
+        private void SweepStuckGuestKeys()
+        {
+            var now = DateTime.UtcNow;
+            const double STUCK_MS = 400;
+
+            foreach (var kv in _guestKeys)
+            {
+                int seat = kv.Key;
+                if (seat < 1 || seat > _bots.Count) continue;
+                var bot = _bots[seat - 1];
+                var k = kv.Value;
+
+                // Самое свежее подтверждение по любой из 4 клавиш.
+                // Если PRESS есть — Seen есть. Если гость отпустил клавишу,
+                // keepalive всё равно шлёт RELEASE каждые 50 мс — но Seen
+                // не обновляется (обновляется только на PRESS).
+                DateTime? latest = null;
+                if (k.LSeen.HasValue && (latest == null || k.LSeen > latest)) latest = k.LSeen;
+                if (k.RSeen.HasValue && (latest == null || k.RSeen > latest)) latest = k.RSeen;
+                if (k.USeen.HasValue && (latest == null || k.USeen > latest)) latest = k.USeen;
+                if (k.DSeen.HasValue && (latest == null || k.DSeen > latest)) latest = k.DSeen;
+
+                if (!latest.HasValue) continue;   // гость ещё ничего не жал — не наша забота
+                if ((now - latest.Value).TotalMilliseconds <= STUCK_MS) continue;
+
+                // Гость молчит > 400 мс. Сбрасываем всё.
+                bool anyPressed = k.L != null || k.R != null || k.U != null || k.D != null;
+                if (!anyPressed) continue;
+
+                k.L = k.R = k.U = k.D = null;
+                if (bot.IsAlive)
+                {
+                    bot.NetYawRate = 0;
+                    bot.NetPitchRate = 0;
+                    System.Diagnostics.Trace.WriteLine(
+                        $"[Input] место {seat}: гость молчит {STUCK_MS} мс — руль сброшен");
+                }
+            }
         }
 
         // ═══════════════════════════════════════════════════════════════════
@@ -1600,6 +1648,7 @@ namespace Snake3D
 
                 while (_logicAccumulator >= LogicInterval)
                 {
+                    SweepStuckGuestKeys();   // ← сброс залипших клавиш ДО тика ботов
                     _ph.Restart(); Update(); _ph.Stop(); _msBrain += _ph.Elapsed.TotalMilliseconds;
                     _logicAccumulator -= LogicInterval;
                     _phTicks++;
