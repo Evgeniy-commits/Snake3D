@@ -252,13 +252,13 @@ namespace Snake3D
         // тот же темп поворота. Отличается только «мозг».
         public static class Bot
         {
-            public const int Count = 3;
+            public static int Count = 3;
             public const int BaseLength = 5;
             public const int MaxLength = 300;
-            public const int LookaheadSteps = 7;
+            public const int LookaheadSteps = 5;
             public const double TurnDegPerSecond = 135.0;
             public const double RespawnDelay = 3.0;
-            public const double MinSpawnDistance = 40.0;
+            public const double MinSpawnDistance = 15.0;
             public const int KillScore = 100;
             public const double MaxHealth = 5.0;
 
@@ -293,17 +293,31 @@ namespace Snake3D
             public const int SegmentIdBase = 10000;
             public const int IdStride = 512;
 
-            public static readonly string[] Names = { "Viper", "Raptor", "Cobra" };
+            public static readonly string[] Names =
+            {
+                "Viper", "Raptor", "Cobra", "Falcon", "Wraith",
+                "Specter", "Nomad", "Blaze", "Frost", "Rogue",
+                "Havoc", "Krait", "Onyx", "Vortex", "Zenith"
+            };
 
             // Палитра случайных цветов ботов (r,g,b в 0..1)
             public static readonly double[][] Colors =
             {
-                new[] { 1.00, 0.30, 0.20 },
-                new[] { 0.20, 0.55, 1.00 },
-                new[] { 1.00, 0.80, 0.10 },
-                new[] { 0.30, 0.90, 0.60 },
-                new[] { 0.85, 0.30, 0.90 },
-                new[] { 1.00, 0.55, 0.10 },
+                new[] { 1.00, 0.30, 0.20 },  // красный
+                new[] { 0.20, 0.55, 1.00 },  // синий
+                new[] { 1.00, 0.80, 0.10 },  // жёлтый
+                new[] { 0.30, 0.90, 0.60 },  // зелёный
+                new[] { 0.85, 0.30, 0.90 },  // фиолетовый
+                new[] { 1.00, 0.55, 0.10 },  // оранжевый
+                new[] { 0.30, 0.85, 0.90 },  // бирюзовый
+                new[] { 0.95, 0.45, 0.55 },  // розовый
+                new[] { 0.65, 0.90, 0.20 },  // лайм
+                new[] { 0.55, 0.45, 0.95 },  // индиго
+                new[] { 0.95, 0.70, 0.75 },  // светло-розовый
+                new[] { 0.40, 0.70, 0.40 },  // тёмно-зелёный
+                new[] { 0.80, 0.80, 0.30 },  // олива
+                new[] { 0.60, 0.40, 0.30 },  // коричневый
+                new[] { 0.55, 0.55, 0.75 },  // серо-голубой
             };
         }
         

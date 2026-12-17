@@ -10,7 +10,7 @@ namespace Snake3D.Net
     public static class SnapshotChunker
     {
         public const byte Tag = 0x20;          // не пересекается с тегами протокола (макс. SHIPCFG = 21)
-        private const int MaxPayload = 1000;    // запас от потолка 1023
+        private const int MaxPayload = 993;    // запас от потолка 1023
 
         public static List<byte[]> Split(int tick, byte[] snapshot)
         {

@@ -14,7 +14,7 @@ namespace Snake3D.Net
     // срабатывает прежний чанк-фолбэк, он сохранён.
     public static class NetSnapshot
     {
-        public const int MaxDatagram = 950;   // порог: выше — чанк-фолбэк
+        public const int MaxDatagram = 1000;   // порог: выше — чанк-фолбэк
 
         // FIX NET-SIZE: точка 12 байт → 6. Шкала 10 = точность 0,1 юнита.
         // ВАЖНО: диапазон short — ±3276,7 юнита. Обе стороны меняются синхронно

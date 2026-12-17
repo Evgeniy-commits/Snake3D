@@ -12,7 +12,7 @@ namespace Snake3D
     // ═══════════════════════════════════════════════════════════════════
     public class BotSnake
     {
-        public readonly string Name;
+        public string Name { get; set; }
         public readonly int Id;                     // номер бота: 0, 1, 2...
 
         // Глобальный id сегмента в прокси: блок 10000+Id*512+local.
@@ -27,10 +27,14 @@ namespace Snake3D
         private readonly double _arenaSize;
         private readonly int _baseLength;
         private readonly BotBrain _brain = new();
-
+                
         public List<Point3D> Segments { get; } = new();
         public Vector3D Forward = new(0, 1, 0);
         public Vector3D Up = new(0, 0, 1);
+        public Vector3D PrevForward = new(0, 1, 0);
+        public Vector3D NextForward = new(0, 1, 0);
+        public Vector3D PrevUp = new(0, 0, 1);
+        public Vector3D NextUp = new(0, 0, 1);
 
         // Сетевой ввод гостя: 0=нет, 1=лево, 2=право, 3=вверх, 4=вниз.
         // Съедается в начале Tick — до следующего поворота мозг действует как обычно
@@ -109,6 +113,9 @@ namespace Snake3D
                 Segments.Add(head + forward * (-_step * i));
             Forward = forward;
             Up = Math.Abs(forward.Y) < 0.9 ? new Vector3D(0, 0, 1) : new Vector3D(1, 0, 0);
+
+            PrevForward = NextForward = Forward;
+            PrevUp = NextUp = Up;
 
             Prev.Clear(); Next.Clear();
             foreach (var s in Segments) { Prev.Add(s); Next.Add(s); }
@@ -207,6 +214,9 @@ namespace Snake3D
             Prev.Clear();
             foreach (var s in Segments) Prev.Add(s);
 
+            PrevForward = Forward;
+            PrevUp = Up;
+
             // 1. Куда летим: у гостевого бота рулит только сетевой ввод.
             // Мозг перезаписывает Forward каждый тик — поэтому полностью в стороне
             if (NetControlled)
@@ -256,7 +266,14 @@ namespace Snake3D
             }
             else
             {
+                // FIX BOT-STUTTER: AI-STAGGER (Decide раз в 3 тика) дёргал ботов — курс
+                // резко менялся на тиках Decide. Раньше Decide каждый тик давал плавный
+                // курс (15 направлений × maxTurn/2 шага). Откатили — плавность вернулась.
+                // Нагрузка на мозг не критична — PlaceBotShip давал больше просадки,
+                // см. FIX PERF-BOTSHIP в прокси.
                 Forward = _brain.Decide(this, game).Normalized();
+
+                // Нормализация Up — каждый тик
                 double dUpF = Vector3D.DotProduct(Up, Forward);
                 Up = (Up - Forward * dUpF).Normalized();
                 if (Up.Length < 1e-6)
@@ -277,7 +294,7 @@ namespace Snake3D
                         case 4: Forward = upRef * -1.0; break;
                     }
                     NetTurn = 0;
-                }
+                }                
             }
 
             // Зона отчуждения вокруг корабля игрока: бот, подлетевший вплотную,
@@ -481,6 +498,8 @@ namespace Snake3D
             // Снимок ПОСЛЕ тика
             Next.Clear();
             foreach (var s in Segments) Next.Add(s);
+            NextForward = Forward;
+            NextUp = Up;
         }
 
         // Рендер: та же lerp-интерполяция, что у игрока, но по своим спискам
@@ -498,12 +517,12 @@ namespace Snake3D
 
                 if (i == 0)
                 {
-                    // Голова = корабль. Ориентацию не интерполируем (доводим
-                    // Forward тиками), позиция — lerp, как у сегментов.
-                    Forward = Forward.Normalized();
-                    Vector3D up = Up.Normalized();
-                    _proxy.PlaceBotShip(Id, x, y, z,
-                        Forward.X, Forward.Y, Forward.Z, up.X, up.Y, up.Z);
+                    var f = Norm(Lerp(PrevForward, NextForward, alpha));
+                    var u = Lerp(PrevUp, NextUp, alpha);
+                    double dot = u.X * f.X + u.Y * f.Y + u.Z * f.Z;
+                    u = new Vector3D(u.X - f.X * dot, u.Y - f.Y * dot, u.Z - f.Z * dot);
+                    u = Norm(u);
+                    _proxy.PlaceBotShip(Id, x, y, z, f.X, f.Y, f.Z, u.X, u.Y, u.Z);
                 }
                 else
                 {
@@ -520,6 +539,15 @@ namespace Snake3D
             var cross = Vector3D.CrossProduct(a, v);
             double dot = Vector3D.DotProduct(a, v);
             return (v * c + cross * s + a * (dot * (1.0 - c))).Normalized();
+        }
+
+        private static Vector3D Lerp(Vector3D a, Vector3D b, double t) => 
+            new(a.X + (b.X - a.X) * t, a.Y + (b.Y - a.Y) * t, a.Z + (b.Z - a.Z) * t);
+
+        private static Vector3D Norm(Vector3D v)
+        {
+            double l = Math.Sqrt(v.X * v.X + v.Y * v.Y + v.Z * v.Z);
+            return l > 1e-9 ? new Vector3D(v.X / l, v.Y / l, v.Z / l) : v;
         }
     }
 }

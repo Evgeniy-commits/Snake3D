@@ -82,10 +82,20 @@ namespace Snake3D.Net
         private bool _clockInit;
         private long _lastApplyArrMs;
 
+        // FIX CLOCK: игровые часы гостя, синхронизированные с хостом
+        private double _hostMs;
+        private double _tickMsPrev, _tickMsCur;
+        private long _lastRenderNow;
+
         // FIX v10: растянутый интервал интерполяции — потерянные тики
         // (1–3 шт.) проигрываются сжато за один интервал доставки,
         // вместо телепорта. Телепорт остаётся только для реальных обрывов
         private double _spanMs;
+
+        // FIX ALPHA-NO-CLAMP: эффективный span для alpha. Растягивается при
+        // задержке снапшота, чтобы alpha не упиралась в 1.0 и не «застывала»
+        // на cur. Сбрасывается в Apply при приходе нового снапшота.
+        private double _spanEffective;
 
         // FIX v6: реальный интервал прихода снапшотов (EMA) и счётчики перфа
         private long _lastArrWall;
@@ -136,11 +146,30 @@ namespace Snake3D.Net
             if (periodMs > 10f && periodMs < 500f) _tickPeriodMs = periodMs;
 
             if (_clockInit && tick < _lastTick)
-            {
+            {                
                 if (_lastTick - tick > 1000) _clockInit = false;   // рестарт хоста
                 else return;                                       // устаревший пакет — в мусор
             }
+            if (_clockInit && tick == _lastTick) return;
+
             int dTicks = _clockInit ? tick - _lastTick : 1;
+
+            // FIX CLOCK: игровое время тика. tick * период — уже есть (_curSnapTimeMs),
+            // так что можно обойтись без новых байтов в пакете
+            double hostTime = tick * _tickPeriodMs;
+            _tickMsPrev = _clockInit ? _tickMsCur : hostTime - _tickPeriodMs;
+            _tickMsCur = hostTime;
+
+            if (!_clockSync || dTicks > 12)
+            {
+                _hostMs = hostTime; _clockSync = true;   // привязка после обрыва
+            }
+            else
+            {
+                double err = hostTime - _hostMs;
+                if (Math.Abs(err) > _tickPeriodMs * 2.0) _hostMs = hostTime;  // скачок
+                else _hostMs += err * 0.08;                                  // мягкая подгонка
+            }
 
             // FIX LOSS: телепорт только при настоящем обрыве (>12 тиков).
             // FIX LOSS 2: потолок пропусков поднят 3 → 8 — в плохой среде
@@ -154,13 +183,19 @@ namespace Snake3D.Net
             _missedTicksAcc += miss;
             if (miss > 0) _missedEvents++;
 
-            // Время прихода — из колбэка (arrivalMs), а не из момента выполнения
-            // на UI-потоке: под нагрузкой Apply опаздывает на 10–30 мс, и
-            // sinceArr в TickRender получается короче реального → картинка дёргается.
+            // FIX ARR-GAP-POISON: не обновлять EMA на дубликатах (keepalive во время
+            // паузы/смерти — tick тот же, dTicks==0) и на аномальных разрывах
+            // (>1.8× заявленного периода — пауза, обрыв, рестарт хоста).
+            //
+            // Раньше: keepalive-пакеты каждые 300мс уводили _arrGapMs в 300.
+            // span = max(tickPeriod, arrGap) = 300 → alpha не успевала дойти до 1.0
+            // за 78мс между снапшотами (только ~0.26), потом скачок вперёд при
+            // следующем приходе. Стриттер 1–2 сек после снятия паузы.
             if (_lastArrWall > 0)
             {
                 double gap = arrivalMs - _lastArrWall;
-                if (gap > 1.0 && gap < 500.0)
+                double maxGap = _tickPeriodMs * 1.8;
+                if (dTicks > 0 && gap > 1.0 && gap < maxGap)
                     _arrGapMs = _arrGapMs <= 0.0 ? gap : _arrGapMs * 0.6 + gap * 0.4;
             }
             _lastArrWall = arrivalMs;
@@ -196,13 +231,30 @@ namespace Snake3D.Net
                 bool alive = r.GetByte() == 1;
                 if (!alive)
                 {
-                    if (id == OwnBotId) { MyDead = true; MyHealth = 0; }   // FIX HUD: свой бот умер
+                    if (id == OwnBotId)
+                    {
+                        MyDead = true;
+                        MyHealth = 0;
+                        // FIX CAM-SNAP-RESPAWN: при респавне своего бота камера должна
+                        // мгновенно встать за голову, а не лететь через всю арену с lerp
+                        // (позиция респавна может быть далеко от места смерти).
+                        _camSnapped = false;
+                    }
                     if (_bots.TryGetValue(id, out var dead))
                     {
                         int baseSlot = 10000 + id * 512;
                         for (int k = 0; k < dead.Rendered; k++) _p.RemoveSegment(baseSlot + k);
                         _bots.Remove(id);
                     }
+
+                    // FIX HALO-STUCK: погасить ореолы при смерти. Новый BotBody при
+                    // респавне имеет ShieldShown=false/BoostShown=false, а бот спавнится
+                    // без щита/буста (Shield=false). Сравнение b.Shield != b.ShieldShown
+                    // даст false==false → SetBotShipShield не вызовется, и старый ореол
+                    // (если был активен перед смертью) останется висеть на сцене.
+                    _p.SetBotShipShield(id, false, 0.0);
+                    _p.SetBotShipBoost(id, false, 0.0);
+
                     _p.PlaceBotShip(id, 0, -10000.0, 0, 0, 1, 0, 0, 0, 1);
                     continue;
                 }
@@ -398,43 +450,86 @@ namespace Snake3D.Net
             }
             _hasSnap = true;
             _appliesN++;
+            _spanEffective = 0;
         }
 
         // FIX CRYSTAL-DELTA: режимы секции — 0 нет изменений, 1 полный список,
         // 2 дельта (удалённые id + добавленные id с точками). Прокси
         // перестраивается только когда состав действительно изменился.
         // Формат зеркалит WriteCrystals на хосте — менять только синхронно!
+        private readonly List<int> _crystalOrder = new();
+        private readonly Dictionary<int, int> _crystalIdToIndex = new();
+
         private void ApplyCrystalSection(NetDataReader r)
         {
             byte mode = r.GetByte();
+
+            System.Diagnostics.Trace.WriteLine($"[Cryst] mode={mode}, count={_crystalOrder.Count}");
+
             if (mode == 0) return;
 
             if (mode == 1)
             {
+                // Полный список: полный сброс + перестройка
                 _crystalById.Clear();
+                _crystalOrder.Clear();
+                _crystalIdToIndex.Clear();
+                _p.ClearCrystals();
+
                 int n = r.GetInt();
                 for (int i = 0; i < n; i++)
                 {
                     int id = r.GetInt();
-                    _crystalById[id] = ReadPoint(r);
+                    var pos = ReadPoint(r);
+                    _crystalById[id] = pos;
+                    _crystalOrder.Add(id);
+                    _crystalIdToIndex[id] = i;
+                    _p.AddCrystalAt(i, pos.X, pos.Y, pos.Z, _t.CrystalRadius);
                 }
-            }
-            else
-            {
-                int remN = r.GetInt();
-                for (int i = 0; i < remN; i++) _crystalById.Remove(r.GetInt());
-                int addN = r.GetInt();
-                for (int i = 0; i < addN; i++)
-                {
-                    int id = r.GetInt();
-                    _crystalById[id] = ReadPoint(r);
-                }
+                return;
             }
 
-            _p.ClearCrystals();
-            int idx = 0;
-            foreach (var kv in _crystalById)
-                _p.AddCrystalAt(idx++, kv.Value.X, kv.Value.Y, kv.Value.Z, _t.CrystalRadius);
+            // Дельта: удалённые + добавленные
+            int remN = r.GetInt();
+            for (int i = 0; i < remN; i++)
+            {
+                int id = r.GetInt();
+                if (!_crystalIdToIndex.TryGetValue(id, out int idx)) continue;
+
+                _p.RemoveCrystalAt(idx);
+
+                // Сдвигаем индексы всех, кто был после удалённого
+                for (int k = idx + 1; k < _crystalOrder.Count; k++)
+                    _crystalIdToIndex[_crystalOrder[k]] = k - 1;
+
+                _crystalOrder.RemoveAt(idx);
+                _crystalIdToIndex.Remove(id);
+                _crystalById.Remove(id);
+            }
+
+            int addN = r.GetInt();
+            for (int i = 0; i < addN; i++)
+            {
+                int id = r.GetInt();
+                var pos = ReadPoint(r);
+
+                if (_crystalIdToIndex.ContainsKey(id))
+                {
+                    // Уже есть — только позицию обновим (на случай, если хост
+                    // переставил кристалл; сейчас не двигаются, но дельта может
+                    // прислать id повторно). Прокси не трогаем — позиция в
+                    // _crystalBase, её меняет только Clear+Add. Если реально
+                    // сдвинулся — см. примечание ниже.
+                    _crystalById[id] = pos;
+                    continue;
+                }
+
+                int idx = _crystalOrder.Count;   // в конец
+                _crystalOrder.Add(id);
+                _crystalIdToIndex[id] = idx;
+                _crystalById[id] = pos;
+                _p.AddCrystalAt(idx, pos.X, pos.Y, pos.Z, _t.CrystalRadius);
+            }
         }
 
         // Вызывается из OnFrame КАЖДЫЙ кадр: двигает сегменты, корабли и снаряды
@@ -455,15 +550,27 @@ namespace Snake3D.Net
 
             var sw = System.Diagnostics.Stopwatch.StartNew();   // DIAG
 
-            // span = max(заявленный период × потери, фактический интервал доставки).
-            // Если снапшоты фактически идут через 60 мс, растягиваем интерполяцию
-            // до 60 — alpha дойдёт ровно к приходу следующего снапшота, без
-            // джиттера. Никаких `miss` тут не нужно — _spanMs уже включает пропуски.
+            // FIX ALPHA-NO-CLAMP: было Math.Min(1.0, sinceArr/span) — alpha упиралась
+            // в 1.0, cur показывался, ждал новый снапшот → «залетел вперёд». Потом
+            // новый снапшот — prev=cur, cur=new → «перерисовка назад».
+            // Теперь: _spanEffective растёт до sinceArr, alpha плавно тянется к 1.0,
+            // не застывает.
             double tickSpan = _spanMs > 0 ? _spanMs : _tickPeriodMs;
             double actualGap = _arrGapMs > 0 ? _arrGapMs : _tickPeriodMs;
-            double span = Math.Max(Math.Max(30.0, tickSpan), actualGap);
+            double baseSpan = Math.Max(Math.Max(30.0, tickSpan), actualGap);
+            if (_spanEffective < baseSpan) _spanEffective = baseSpan;
+
+
+
             double sinceArr = now - _lastApplyArrMs;
-            double alpha = Math.Max(0.0, Math.Min(1.0, sinceArr / span));
+            double alpha = sinceArr / _spanEffective;
+            if (alpha > 1.0)
+            {
+                // Снапшот задержался — растягиваем span до sinceArr, alpha = 1.0
+                _spanEffective = sinceArr;
+                alpha = 1.0;
+            }
+            if (alpha < 0.0) alpha = 0.0;
 
             // FIX v4: датчик — «применено/с» это главный маркер:
             // если применений меньше ~14, Apply недодаёт снапшотов — виноват путь
@@ -556,8 +663,25 @@ namespace Snake3D.Net
                 if (b.Cur.Count > 0)
                 {
                     var head = Lerp(b.Prev.Count > 0 ? b.Prev[0] : b.Cur[0], b.Cur[0], alpha);
-                    var bf = Norm(Lerp(b.FPrev, b.FCur, alpha));
-                    var bu = Norm(Lerp(b.UPrev, b.UCur, alpha));
+                    // FIX ZERO-DIR-RESPAWN: свежий бот (после респавна) имеет Prev.Count==0
+                    // и FPrev/UPrev==(0,0,0) — new BotBody. Lerp((0,0,0), FCur, alpha) при
+                    // alpha==0 даёт нулевой вектор. Norm((0,0,0)) возвращает (0,0,0) (len<1e-9).
+                    // PlaceBotShip получает нулевой forward/up → gp_Dir бросает в OCCT
+                    // (Standard_ConstructionError) или ship получает вырожденный базис.
+                    // Для свежего бота — брать FCur/UCur напрямую, без Lerp.
+                    Pnt bfRaw, buRaw;
+                    if (b.Prev.Count > 0)
+                    {
+                        bfRaw = Lerp(b.FPrev, b.FCur, alpha);
+                        buRaw = Lerp(b.UPrev, b.UCur, alpha);
+                    }
+                    else
+                    {
+                        bfRaw = b.FCur;
+                        buRaw = b.UCur;
+                    }
+                    var bf = Norm(bfRaw);
+                    var bu = Norm(buRaw);
                     double dUp = bu.X * bf.X + bu.Y * bf.Y + bu.Z * bf.Z;
                     bu = Norm(new Pnt(bu.X - bf.X * dUp, bu.Y - bf.Y * dUp, bu.Z - bf.Z * dUp));
                     _p.PlaceBotShip(kv.Key, head.X, head.Y, head.Z, bf.X, bf.Y, bf.Z, bu.X, bu.Y, bu.Z);

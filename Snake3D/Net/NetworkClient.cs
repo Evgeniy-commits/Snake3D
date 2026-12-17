@@ -50,6 +50,11 @@ namespace Snake3D.Net
         // FIX SHIP: хост: место → индекс корабля гостя (приехал в HELLO)
         private readonly Dictionary<int, byte> _shipBySeat = new();
 
+        // FIX BOT-NAME: обратный словарь место → имя. _seatByGuest даёт только
+        // name→seat; чтобы при спавне бота узнать имя по месту (seat=1..Count),
+        // нужен прямой лукап. Без него SpawnBots не может взять имя гостя.
+        private readonly Dictionary<int, string> _nameBySeat = new();
+
         private readonly Dispatcher _ui = Dispatcher.CurrentDispatcher;
         // FIX NET-BIG: сборщик чанков живёт здесь — кормим его до события,
         // гостю наружу уходит только ЦЕЛЫЙ снапшот
@@ -99,6 +104,12 @@ namespace Snake3D.Net
         // FIX SHIP: корабль гостя по месту; 0 — дефолт, если HELLO был без байта
         public byte GuestShipIndex(int seat) =>
             _shipBySeat.TryGetValue(seat, out var s) ? s : (byte)0;
+
+        // FIX BOT-NAME: имя гостя по месту. Возвращает null, если место
+        // ещё не занято (или гость не прислал HELLO). SnakeGame.SpawnBots
+        // зовёт это для seat = botIdx+1: если null — fallback на Names[i].
+        public string? GuestName(int seat) =>
+            _nameBySeat.TryGetValue(seat, out var n) ? n : null;
 
         // FIX DIAG: сырые датаграммы в секунду — дискриминатор потерь.
         // Ожидание ~45/с (15 снапшотов × 3 чанка). Если 45 — все датаграммы
@@ -258,6 +269,14 @@ namespace Snake3D.Net
                             _seatByGuest[guestName] = gSeat;
                             isNew = true;
                         }
+
+                        // FIX BOT-NAME: обратный лукап seat → name для SpawnBots.
+                        // Обновляем КАЖДЫЙ HELLO (не только новый): если гость сменил имя
+                        // при переподключении с тем же seat — имя на боте обновится.
+                        // (На практике при переподключении seat будет новым — старый
+                        //  не освобождается; но обратный словарь всё равно надо держать
+                        //  в актуальном состоянии.)
+                        _nameBySeat[gSeat] = guestName;
 
                         // Новый гость не видел прошлых состояний списков —
                         // сбрасываем кэш, следующий снапшот отдаст арену целиком

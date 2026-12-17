@@ -131,6 +131,46 @@ namespace Snake3D
             double crashR = GameConfig.StepLength * 0.6;                // тот же радиус аварии
             double mineR = bot.SegmentRadius + bot.FoodRadius + 0.8;    // тот же допуск, что у игрока на минах
 
+            // FIX BRAIN-OPT: враги для PathThreat — тоже предвычисляем.
+            var enemies = new List<EnemyInfo>(1 + game.Bots.Count);
+            {
+                // Игрок
+                if (game.PlayerSegments.Count > 0)
+                    enemies.Add(new EnemyInfo { Head = game.Head, Fwd = game.Forward });
+
+                // Боты
+                foreach (var other in game.Bots)
+                {
+                    if (other == null || !other.IsAlive || other == bot) continue;
+                    if (other.Segments.Count == 0) continue;
+                    enemies.Add(new EnemyInfo { Head = other.Segments[0], Fwd = other.Forward });
+                }
+            }
+
+            // FIX BRAIN-OPT: предвычисляем жертв ОДИН раз на тик.
+            // Раньше HuntPull звался для каждого кандидата × каждой жертвы (225 раз).
+            var victims = new List<VictimInfo>(1 + game.Bots.Count);
+            {
+                double biteRange = bot.Step * (GameConfig.Bot.LookaheadSteps + 10);
+                double chaseRange = game.ArenaSize;
+
+                // Игрок — приоритетная жертва (если вообще можно охотиться)
+                bool canHuntPlayer = game.Mode == GameMode.FreeHunt
+                                     || GameConfig.Mission.BotThreat >= 1;
+                if (canHuntPlayer && game.PlayerSegments.Count >= 6)
+                {
+                    victims.Add(MakeVictim(game.PlayerSegments, bot, biteRange, chaseRange, isPlayer: true));
+                }
+
+                // Другие боты
+                foreach (var other in game.Bots)
+                {
+                    if (other == null || !other.IsAlive || other == bot) continue;
+                    if (other.Segments.Count < 6) continue;
+                    victims.Add(MakeVictim(other.Segments, bot, biteRange, chaseRange, isPlayer: false));
+                }
+            }
+
             Vector3D best = forward;
             double bestScore = double.NegativeInfinity;
 
@@ -190,7 +230,8 @@ namespace Snake3D
                     double s = Evaluate(dir, head, bot.Step, GameConfig.Bot.LookaheadSteps,
                                          half, crashR, mineR, obstacles, nearMines,
                                          nearCrystals, pickups, straight, depotTarget,
-                                          game.Shields, game.Boosts, game, bot, huntActive);
+                                          game.Shields, game.Boosts, game, bot, huntActive,
+                                          victims, enemies);
                     if (s > bestScore) { bestScore = s; best = dir; }
                 }
             }
@@ -206,7 +247,8 @@ namespace Snake3D
                 IReadOnlyList<Point3D> crystals, IReadOnlyList<Point3D> pickups,
                 bool isStraight, Point3D? depotTarget,
                 IReadOnlyList<Point3D> shieldList, IReadOnlyList<Point3D> boostList,
-                SnakeGame game, BotSnake bot, bool hunting)
+                SnakeGame game, BotSnake bot, bool hunting,
+                List<VictimInfo> victims, List<EnemyInfo> enemies)
         {
             Point3D pos = head;
             Point3D safe = head;
@@ -313,20 +355,18 @@ namespace Snake3D
 
             // ── Охота за хвостом: только вне депо-режима. Раненый бот,
             // летящий за патронами, не должен отвлекаться на охоту ──
-            if (!depotTarget.HasValue)
+            if (!depotTarget.HasValue && !missionPassive)
             {
-                if (!depotTarget.HasValue && !missionPassive)
+                double aggro = GameConfig.Mission.BotAggression;
+                double playerBias = GameConfig.Mission.HuntPlayer ? 2.0 : 1.0;
+
+                foreach (var v in victims)
                 {
-                    // Агрессия миссии: множитель 1.0..3.0, растёт с уровнем (4+)
-                    double aggro = GameConfig.Mission.BotAggression;
-                    double hp = HuntPull(pos, game.PlayerSegments, bot, game);
-                    double playerBias = GameConfig.Mission.HuntPlayer ? 2.0 : 1.0;
-                    score += hp * 4000.0 * aggro * diffMul * playerBias;
-                    foreach (var other in game.Bots)
-                    {
-                        if (other == null || !other.IsAlive || other == bot) continue;
-                        score += HuntPull(pos, other.Segments, bot, game) * 4000.0 * aggro * diffMul;
-                    }
+                    double hp = PullFromVictim(pos, v);
+                    if (hp <= 0.0) continue;
+
+                    double mult = v.IsPlayer ? playerBias : 1.0;
+                    score += hp * 4000.0 * aggro * diffMul * mult;
                 }
             }
 
@@ -363,19 +403,20 @@ namespace Snake3D
             if (isStraight) score += 15.0;      // прямой курс предпочтительнее — меньше дёрганья
             score += _rand.NextDouble() * 8.0;  // капля хаоса: боты не ходят строем
 
-            // ── Агрессия: подставиться под прогноз курса врага. Вне депо,
-            // вне пассивной миссии ──
+            // FIX BRAIN-OPT: PathThreat считается по предвычисленным «врагам».
+            // Враг — это (Head, Forward) — не зависит от кандидата, поэтому
+            // вычисляем один раз в Decide.
             if (!depotTarget.HasValue && !missionPassive)
             {
                 double aggro = GameConfig.Mission.BotAggression;
-                double aggression = PathThreat(pos, game.Head, game.Forward, stepLen, lookahead) * aggro * diffMul;
-                foreach (var other in game.Bots)
+                double aggression = 0.0;
+
+                foreach (var e in enemies)
                 {
-                    if (other == null || !other.IsAlive || other == bot) continue;
-                    aggression = Math.Max(aggression,
-                        PathThreat(pos, other.Segments[0], other.Forward, stepLen, lookahead) * aggro * diffMul);
+                    double t = PathThreat(pos, e.Head, e.Fwd, stepLen, lookahead);
+                    if (t > aggression) aggression = t;
                 }
-                score += aggression;
+                score += aggression * aggro * diffMul;
             }
 
             // ── Охота с оружием: чем точнее нос на жертву, тем сильнее тяга ──
@@ -634,6 +675,90 @@ namespace Snake3D
         //    //        $"[Hunt] бот {bot.Id} дистанция до хвоста={d:F0} тяга={0.30 * advantage * (1.0 - d / chaseRange):F2}");
         //    return 0.30 * advantage * (1.0 - d / chaseRange);
         //}
+
+        // FIX BRAIN-OPT: предвычисленные данные жертвы. Раньше HuntPull звался
+        // 15 кандидатов × 15 жертв = 225 раз на тик на бота → 3600 вызовов при
+        // 15 ботах → мозг: 45 мс. Теперь tip/vf/advantage считаются ОДИН раз
+        // в Decide, а Evaluate только пересчитывает rel = tip - pos (дешёво).
+        private sealed class VictimInfo
+        {
+            public Point3D Tip;          // кончик хвоста жертвы
+            public Vector3D Vf;          // направление хвоста (tip - предпоследний)
+            public double Advantage;     // вес охоты (длина/длина жертвы)
+            public double BiteRange;     // радиус укуса
+            public double ChaseRange;    // радиус погони
+            public bool IsPlayer;
+        }
+
+        // FIX BRAIN-OPT: предвычисленный «враг» для PathThreat — голова + курс.
+        private struct EnemyInfo
+        {
+            public Point3D Head;
+            public Vector3D Fwd;
+        }
+
+        // FIX BRAIN-OPT: собрать предвычисленные данные одной жертвы.
+        private static VictimInfo MakeVictim(IReadOnlyList<Point3D> segs, BotSnake bot,
+                                             double biteRange, double chaseRange, bool isPlayer)
+        {
+            int n = segs.Count;
+            Point3D tip = segs[n - 1];
+
+            Vector3D vf = new Vector3D(
+                tip.X - segs[n - 2].X,
+                tip.Y - segs[n - 2].Y,
+                tip.Z - segs[n - 2].Z);
+            if (vf.Length < 1e-9) vf = bot.Forward;
+            else vf = vf.Normalized();
+
+            double advantage = 1.0 + (bot.Segments.Count - n) / 20.0;
+            if (advantage < 0.4) advantage = 0.4;
+            if (n > 40) advantage += 0.3;
+
+            return new VictimInfo
+            {
+                Tip = tip,
+                Vf = vf,
+                Advantage = advantage,
+                BiteRange = biteRange,
+                ChaseRange = chaseRange,
+                IsPlayer = isPlayer
+            };
+        }
+
+        // FIX BRAIN-OPT: та же логика, что HuntPull, но по предвычисленным полям.
+        // Единственная «дорогая» операция — rel.Length (sqrt) и проекция.
+        private static double PullFromVictim(Point3D pos, VictimInfo v)
+        {
+            Vector3D rel = new Vector3D(v.Tip.X - pos.X, v.Tip.Y - pos.Y, v.Tip.Z - pos.Z);
+            double d = rel.Length;
+
+            double dot = rel.X * v.Vf.X + rel.Y * v.Vf.Y + rel.Z * v.Vf.Z;
+            bool intercept = false;
+            Point3D target = v.Tip;
+
+            if (dot < -1e-3)
+            {
+                double lead = -d * d / (2.0 * dot);
+                if (lead > d) lead = d;
+                target = new Point3D(v.Tip.X + v.Vf.X * lead,
+                                     v.Tip.Y + v.Vf.Y * lead,
+                                     v.Tip.Z + v.Vf.Z * lead);
+                intercept = true;
+            }
+
+            double dd = Math.Sqrt(
+                (pos.X - target.X) * (pos.X - target.X) +
+                (pos.Y - target.Y) * (pos.Y - target.Y) +
+                (pos.Z - target.Z) * (pos.Z - target.Z));
+
+            if (dd < v.BiteRange)
+                return (1.0 - dd / v.BiteRange) * v.Advantage * (intercept ? 1.5 : 1.0);
+
+            if (d >= v.ChaseRange) return 0.0;
+            return 0.30 * v.Advantage * (1.0 - d / v.ChaseRange) * (intercept ? 2.0 : 0.8);
+        }
+
         private double HuntPull(Point3D pos, IReadOnlyList<Point3D> victimSegs, BotSnake bot, SnakeGame game)
             => HuntPull(pos, victimSegs, bot, game, out _);
 

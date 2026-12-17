@@ -159,7 +159,7 @@
 						<TextBlock x:Name="SpeedLabel" FontSize="12" Foreground="#7E8AB0" Margin="0,2,0,0"/>
 
 						<TextBlock Text="Ботов на арене" Margin="0,14,0,2" Foreground="#9AA6C8"/>
-						<Slider x:Name="OptBots" Minimum="0" Maximum="7" Value="3"
+						<Slider x:Name="OptBots" Minimum="0" Maximum="15" Value="3"
                                 TickFrequency="1" IsSnapToTickEnabled="True"/>
 						<TextBlock x:Name="BotsLabel" FontSize="12" Foreground="#7E8AB0" Margin="0,2,0,0"/>
 

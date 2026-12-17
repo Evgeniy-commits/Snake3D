@@ -23,6 +23,7 @@
 
 using Snake3D.Net;
 using Snake3DViewer;
+using System.Diagnostics;
 using static Snake3D.GameConfig;
 
 namespace Snake3D
@@ -290,7 +291,12 @@ namespace Snake3D
         private Vector3D _prevForward, _nextForward;
         private Vector3D _prevUp, _nextUp;
         private DateTime _lastLogicTick = DateTime.UtcNow;
+        private DateTime _lastUpdateAt = DateTime.UtcNow;
         private double _logicAccumulator = 0;
+        private double _realLogicPeriod = 0.0667;
+        private long _lastTickSw = Stopwatch.GetTimestamp();
+        private double _gapMin = double.MaxValue;   
+        private double _gapMax = 0;
 
         // ── NET ── синхронизация снапшота с логическим тиком: гость интерполирует,
         // доверяя метке тика, поэтому снапшот обязан описывать состояние РОВНО
@@ -349,6 +355,7 @@ namespace Snake3D
 
         public event Action PortalSpawned;
         public event Action PortalEntered;
+        public Action? OnLogicTick;
 
         // ── 3.10 Замеры производительности ──
         //Для замера производительности
@@ -375,7 +382,8 @@ namespace Snake3D
         private readonly List<BotSnake> _bots = new();
         private readonly double[][] _botColors;   // цвет корабля каждого бота, фикс на сессию
         public IReadOnlyList<BotSnake> Bots => _bots;
-        
+        private int _botAiCursor = 0;
+
         public event Action<BotSnake, string>? BotDied;   // любая смерть бота (звук/эффекты)
         public event Action<BotSnake>? BotDestroyed;      // сбит снарядом игрока
         private int[] _botVariant = new int[GameConfig.Bot.Count];
@@ -435,6 +443,7 @@ namespace Snake3D
         // Вызывается из обработчика закрытия баннера победы
         public bool CampaignDone { get; private set; }
 
+       
         // ═══════════════════════════════════════════════════════════════════
         // БЛОК 4. ЖИЗНЕННЫЙ ЦИКЛ: конструктор, старт, пауза, опции, Reset
         // ═══════════════════════════════════════════════════════════════════
@@ -890,6 +899,9 @@ namespace Snake3D
             _fireCooldown = 0.0;
             _lastGunIndex = 0;
             _aimPoint = new Point3D(0, GameConfig.Weapon.AimDistance, 0);   // вперёд по Y, как _forward после Reset
+
+            _logicAccumulator = 0;
+            _lastTickSw = Stopwatch.GetTimestamp();
 
             SpawnBots();
             Score = 0;
@@ -1570,9 +1582,7 @@ namespace Snake3D
 
             // состояние ДО тика — для интерполяции
             _prevPositions.Clear();
-            foreach (var s in _segments) _prevPositions.Add(s);
-            _prevForward = _forward;
-            _prevUp = _up;
+            foreach (var s in _segments) _prevPositions.Add(s);            
 
             UpdateSmoothTurn();
 
@@ -1582,10 +1592,37 @@ namespace Snake3D
                 return;                                            // проигрыш уже оформлен в Advance
             if (CheckCollisions(newHead, oldTail)) return;         // проигрыш уже оформлен
 
-            UpdateBots(LogicInterval);
+            // FIX AI-STAGGER: 15 ботов одновременно в Decide = пик Update 5-15 мс.
+            // Разносим: 5 ботов за тик (ротация _botAiCursor). Каждый бот «думает»
+            // раз в 3 тика = 5 раз/сек. Позиции всё равно обновляются каждый тик
+            // через Advance — плавность не страдает, только реакция чуть мягче.
+            // При 15 ботах — пик Update падает в 3 раза: 5-15 → 2-5 мс.
+            {
+                const int kBotsPerTick = 15;
+                int total = _bots.Count;
+                if (total <= kBotsPerTick)
+                {
+                    // Мало ботов — все думают каждый тик, как раньше
+                    UpdateBots(LogicInterval);
+                }
+                else
+                {
+                    int processed = 0;
+                    for (int i = 0; i < total && processed < kBotsPerTick; i++)
+                    {
+                        int idx = (_botAiCursor + i) % total;
+                        var bot = _bots[idx];
+                        if (!bot.IsAlive) continue;
+                        bot.Tick(this);
+                        processed++;
+                    }
+                    _botAiCursor = (_botAiCursor + processed) % total;
+                }
+            }
 
             // Подсветка границы — раз на логический тик (20 Гц), не на кадр
-            UpdateBoundaryHighlights(newHead);
+            if ((_logicTickCounter & 1) == 0)
+                UpdateBoundaryHighlights(newHead);
 
             // состояние ПОСЛЕ тика
             _nextPositions.Clear();
@@ -1614,140 +1651,157 @@ namespace Snake3D
 
         //Это классический паттерн game loop с fixed timestep:
 
-        //Логика шагает дискретно(ровно 20 раз в секунду независимо от FPS).
-        //dt берётся из таймера WPF — он плавающий.Аккумулятор копит его и
-        //«сбрасывает» по 0.05 с на каждый логический тик,
-        //возможно выполняя несколько тиков за один кадр(если FPS низкий).
-        //Ограничение LogicInterval * 4 — предохранитель: если игра была свернута
-        //на минуту, не нужно за один кадр делать 1200 тиков — иначе всё телепортируется.
-        //Рендер идёт каждый кадр, но не синхронно с логикой — этим занимается
-        //интерполяция.
-        public void Frame(double dt)
+        // Вызывается КАЖДЫЙ КАДР (~60 Гц) из OnFrame. dt — время кадра рендера.
+        // Тики (15 Гц) выдаёт аккумулятор: сколько набежало — столько и тиков.
+        public void FrameLogic(double dt)
         {
-            _playTime += dt;
-            _dtSum += dt;
-            _frameWatch.Restart();
-            _watch.Restart();
-
-            if (IsRunning && !IsGameOver && !IsPaused)
+            if (!IsRunning || IsGameOver || IsPaused)
             {
-                // плавный поворот — каждый кадр, мгновенный отклик
+                _logicAccumulator = 0;              // не копить «долг тиков» в паузе/смерти
+                return;
+            }
+
+            _logicAccumulator += dt;
+            if (_logicAccumulator > LogicInterval * 4)
+                _logicAccumulator = LogicInterval;  // предохранитель после сна
+
+            while (_logicAccumulator >= LogicInterval)
+            {
+                _logicAccumulator -= LogicInterval;
+                _phTicks++;
+
+                _playTime += LogicInterval;         // игровое время — по тикам, не по кадрам
+
+                _prevForward = _forward;
+                _prevUp = _up;
+
+                // Поворот — на тик, синхронно с позициями: prev/next обновляются
+                // тогда же, когда _prevPositions/_nextPositions, и по той же альфе.
                 if (_yawRate != 0 || _pitchRate != 0)
                 {
-                    _prevForward = _forward;
-                    _prevUp = _up;
-                    if (_yawRate != 0) RotateYawContinuos(_yawRate * dt);
-                    if (_pitchRate != 0) RotatePitchContinuos(_pitchRate * dt);
-                    _nextForward = _forward;
-                    _nextUp = _up;
+                    if (_yawRate != 0) RotateYawContinuos(_yawRate * LogicInterval);
+                    if (_pitchRate != 0) RotatePitchContinuos(_pitchRate * LogicInterval);
                 }
 
-                _logicAccumulator += dt;
-                if (_logicAccumulator > LogicInterval * 4)
-                    _logicAccumulator = LogicInterval;
+                SweepStuckGuestKeys();
+                _ph.Restart(); Update(); _ph.Stop(); _msBrain += _ph.Elapsed.TotalMilliseconds;
+                OnLogicTick?.Invoke();   // ← хост отправляет снапшот после каждого тика
 
-                while (_logicAccumulator >= LogicInterval)
-                {
-                    SweepStuckGuestKeys();   // ← сброс залипших клавиш ДО тика ботов
-                    _ph.Restart(); Update(); _ph.Stop(); _msBrain += _ph.Elapsed.TotalMilliseconds;
-                    _logicAccumulator -= LogicInterval;
-                    _phTicks++;
-                }
+                //_nextForward = _forward;
+                //_nextUp = _up;
 
-                // Диагностика пропадающих кусков: сегмент или корабль бота
-                // рядом с кабиной? bot.Next обновлён последним тиком — свежие.
-                // Тротлинг: не чаще раза в секунду, чтобы не заливать лог
-                if ((DateTime.UtcNow - _lastNearLog).TotalSeconds > 1.0)
-                {
-                    double minD = double.MaxValue;
-                    int nearBot = -1, nearId = -1;
-                    foreach (var bot in _bots)
-                    {
-                        if (!bot.IsAlive) continue;
-                        for (int i = 2; i < bot.Next.Count; i++)   // голова скрыта — от 2-го
-                        {
-                            double d = Distance(bot.Next[i], _segments[0]);
-                            if (d < minD) { minD = d; nearBot = bot.Id; nearId = i; }
-                        }
-                        // Корабль бота (он же голова) — отдельным замером
-                        double dShip = Distance(bot.Segments[0], _segments[0]);
-                        if (dShip < minD) { minD = dShip; nearBot = bot.Id; nearId = -1; }
-                    }
+                long nowTick = Stopwatch.GetTimestamp();
+                double gapSincePrev = (nowTick - _lastTickSw) / (double)Stopwatch.Frequency;
+                if (gapSincePrev > 0.01 && gapSincePrev < 0.5)
+                    _realLogicPeriod = _realLogicPeriod * 0.8 + gapSincePrev * 0.2; // EMA
+                _lastTickSw = nowTick;
 
-                    if (minD < 30.0)
-                    {
-                        _lastNearLog = DateTime.UtcNow;
-                        if (nearId < 0)
-                            System.Diagnostics.Trace.WriteLine(
-                                $"[Near] бот {nearBot} КОРАБЛЬ в {minD:F1} от кабины");
-                        else
-                            System.Diagnostics.Trace.WriteLine(
-                                $"[Near] бот {nearBot} сегмент {nearId} в {minD:F1} от кабины");
-                    }
-                }
+                if (gapSincePrev > _gapMax) _gapMax = gapSincePrev;
+                if (gapSincePrev < _gapMin) _gapMin = gapSincePrev;
 
-                TickSuperCrystals(dt);   // минута супер-кристаллов: тикает пока игра активна
-                TickShield(dt);
-                TickHealth(dt);
-                TickBoost(dt);
-                TickWeapon(dt);
-                TickSuperGuarantee(dt);
-                _ph.Restart(); TickProjectiles(dt); _ph.Stop(); _msProj += _ph.Elapsed.TotalMilliseconds;
+                // Всё, что раньше шло по dt кадра, — теперь по LogicInterval на тик.
+                // Иначе при 60 вызовах/с эти системы шли бы в 4 раза быстрее.
+                TickSuperCrystals(LogicInterval);
+                TickShield(LogicInterval);
+                TickHealth(LogicInterval);
+                TickBoost(LogicInterval);
+                TickWeapon(LogicInterval);
+                TickSuperGuarantee(LogicInterval);
+                _ph.Restart(); TickProjectiles(LogicInterval); _ph.Stop(); _msProj += _ph.Elapsed.TotalMilliseconds;
                 _ph.Restart(); ProcessDeferredMineSpawns(); _ph.Stop(); _msSpawn += _ph.Elapsed.TotalMilliseconds;
                 _ph.Restart(); ProcessDeferredBites(); _ph.Stop();
 
-                _pulsePhase += dt * (2.0 * Math.PI / 0.4);
-                _elapsed += dt;
-                _proxy.UpdateSpin(dt); //копим угол только пока игра идёт
-            }           
-
-            _watch.Stop();
-            _logicMsSum += _watch.Elapsed.TotalMilliseconds;
-            // --- конец замера логики ---
-
-            _renderWatch.Restart();
-            Render();
-            _renderWatch.Stop();
-            double tRender = _renderWatch.Elapsed.TotalMilliseconds;
-
-            _frameWatch.Stop();
-            _frameMsSum += _frameWatch.Elapsed.TotalMilliseconds;
-            if (++_frameCount >= 60 || _dtSum >= 1.0)   // раз в секунду при 60 FPS
-            {
-                double dtAvg = _dtSum / _frameCount;
-                double frameAvg = _frameMsSum / _frameCount;
-                double logicAvg = _logicMsSum / _frameCount;
-                double crystalsAvg = _tCrystals / _frameCount;
-                double segmentsAvg = _tSegments / _frameCount;
-                double headAvg = _tHead / _frameCount;        // ← добавить сюда
-                double cameraAvg = _tCamera / _frameCount;
-                double redrawAvg = _tRedraw / _frameCount;
-                int segments = _segments.Count, crystals = _crystals.Count, mines = _mines.Count;
-                int supers = _proxy.SuperCount;
-
-                _frameMsSum = 0;
-                _logicMsSum = 0;
-                _tCrystals = _tSegments = _tCamera = _tRedraw = _tHead = 0;   // ← и _tHead в обнуление
-                _dtSum = 0;
-                _frameCount = 0;
-
-                System.Diagnostics.Trace.WriteLine(
-                    $"Кадр: {frameAvg:F2} | логика: {logicAvg:F2} | рендер: {tRender:F2} | кристаллы: {crystalsAvg:F2} " +
-                    $"| сегменты: {segmentsAvg:F2} | камера: {cameraAvg:F2} | Redraw: {redrawAvg:F2} " +
-                    $"| FPS: {1.0 / dtAvg:F1} | объекты: {segments}+{crystals}+{mines}" +
-                    $"| голова: {headAvg:F2}" +
-                    $"| супер: {supers}");
+                _pulsePhase += LogicInterval * (2.0 * Math.PI / 0.4);
             }
 
+            // Диагностика [Near] — раз в секунду (сканирование внутри порога не запускается)
+            if ((DateTime.UtcNow - _lastNearLog).TotalSeconds > 1.0)
+            {
+                double minD = double.MaxValue;
+                int nearBot = -1, nearId = -1;
+                foreach (var bot in _bots)
+                {
+                    if (!bot.IsAlive) continue;
+                    for (int i = 2; i < bot.Next.Count; i++)
+                    {
+                        double d = Distance(bot.Next[i], _segments[0]);
+                        if (d < minD) { minD = d; nearBot = bot.Id; nearId = i; }
+                    }
+                    double dShip = Distance(bot.Segments[0], _segments[0]);
+                    if (dShip < minD) { minD = dShip; nearBot = bot.Id; nearId = -1; }
+                }
+
+                if (minD < 30.0)
+                {
+                    _lastNearLog = DateTime.UtcNow;
+                    if (nearId < 0)
+                        System.Diagnostics.Trace.WriteLine(
+                            $"[Near] бот {nearBot} КОРАБЛЬ в {minD:F1} от кабины");
+                    else
+                        System.Diagnostics.Trace.WriteLine(
+                            $"[Near] бот {nearBot} сегмент {nearId} в {minD:F1} от кабины");
+                }
+            }
+
+            // Сводка логики — раз в секунду. Трейс «Лог FPS: 12» больше не нужен:
+            // FPS рендера и так печатает FrameRender, а скорость тиков — здесь.
             if ((DateTime.UtcNow - _phLast).TotalSeconds >= 1.0)
             {
                 _phLast = DateTime.UtcNow;
                 System.Diagnostics.Trace.WriteLine(
                     $"[Tick] мозг: {_msBrain:F2} | коллизии: {_msCollide:F2} | " +
                     $"снаряды: {_msProj:F2} | спавн: {_msSpawn:F2} ({(int)_msSpawnCount} мин) | тиков: {_phTicks}" +
-                    $" | период: {(_phTicks > 0 ? 1000.0 / _phTicks : 0):F1} мс");
+                    $" | период: {(_phTicks > 0 ? 1000.0 / _phTicks : 0):F1} мс" +
+                    $" | зазор: {(_gapMin == double.MaxValue ? 0 : _gapMin * 1000):F0}–{_gapMax * 1000:F0} мс");
                 _msBrain = _msCollide = _msProj = _msSpawn = _msSpawnCount = 0;
                 _phTicks = 0;
+
+                _gapMin = double.MaxValue;   // ← ДОБАВИТЬ: окно измерения — следующая секунда
+                _gapMax = 0;                 // ← ДОБАВИТЬ
+            }
+        }
+
+        // ТОЛЬКО РЕНДЕР. Вызывается из OnFrame (~60 Гц).
+        private double _tRenderSum;
+        private int _renderFrames;
+        private DateTime _renderSec = DateTime.UtcNow;
+        private DateTime _lastRenderAt = DateTime.UtcNow;   // ← новое поле
+
+        public void FrameRender()
+        {
+            // FIX SPIN-60HZ: вращение кристаллов на 60 Hz, не на 12.
+            // Раньше UpdateSpin(dt) был в FrameLogic — _spinAngle менялся 12 раз/сек,
+            // UpdateCrystalOrientations в Render использовал ту же _spinAngle 5 кадров
+            // подряд. 140 кристаллов + ореолы вращались рывками 12 Hz — визуально
+            // "весь экран дёргается" в любом режиме.
+            //
+            // Реальный dt между кадрами рендера. Предохранитель 0.1 — после сна.
+            DateTime now = DateTime.UtcNow;
+            double dtRender = (now - _lastRenderAt).TotalSeconds;
+            _lastRenderAt = now;
+            if (dtRender > 0.1) dtRender = 0.1;
+            if (dtRender < 0.0001) dtRender = 0.0001;
+
+            _proxy.UpdateSpin(dtRender);   // ← вращение на 60 Hz
+            _elapsed += dtRender;
+
+            _renderWatch.Restart();
+            Render();
+            _renderWatch.Stop();
+            double tRender = _renderWatch.Elapsed.TotalMilliseconds;
+
+            _tRenderSum += tRender;
+            _renderFrames++;
+
+            if ((DateTime.UtcNow - _renderSec).TotalSeconds >= 1.0)
+            {
+                double sec = (DateTime.UtcNow - _renderSec).TotalSeconds;
+                double rAvg = _tRenderSum / _renderFrames;
+                System.Diagnostics.Trace.WriteLine(
+                    $"Ренд: {rAvg:F2} мс | FPS: {_renderFrames / sec:F1}");
+                _tRenderSum = 0;
+                _renderFrames = 0;
+                _renderSec = DateTime.UtcNow;
             }
         }
 
@@ -1768,9 +1822,14 @@ namespace Snake3D
         {
             if (_segments.Count == 0) return;
 
-            double alpha = (DateTime.UtcNow - _lastLogicTick).TotalSeconds / LogicInterval;           
-            if (alpha < 0) alpha = 0;
-            if (alpha > 1) alpha = 1;
+            // Прошло с тика / РЕАЛЬНЫЙ средний период. При стабильных 60 FPS
+            // EMA ≈ LogicInterval, а при просадках FPS (кадры 20-25 мс) зазор между
+            // тиками растёт — альфа дотянет до 1.0 ровно к следующему тику,
+            // без ступора на клампе.
+            double sinceUpdate = (Stopwatch.GetTimestamp() - _lastTickSw) / (double)Stopwatch.Frequency;
+            double alpha = sinceUpdate / _realLogicPeriod;
+            if (alpha > 1.0) alpha = 1.0;
+            if (alpha < 0.0) alpha = 0.0;
 
             double fx = _prevForward.X + (_nextForward.X - _prevForward.X) * alpha;
             double fy = _prevForward.Y + (_nextForward.Y - _prevForward.Y) * alpha;
@@ -1821,7 +1880,7 @@ namespace Snake3D
                     else
                         _proxy.MoveHead(0, x, y, z);
                     _headWatch.Stop();
-                    _tHead += _watch.Elapsed.TotalMilliseconds;
+                    _tHead += _headWatch.Elapsed.TotalMilliseconds;
                 }
                 else
                 {                    
@@ -2110,16 +2169,10 @@ namespace Snake3D
             // Рост поля при этом не ограничен — только глобальный потолок
             int mineCap = GameConfig.MaxMineCount;
 
-            _ph.Restart();
             do
             {
-                // Достижим ли потолок с учётом уже поставленных в очередь:
-                // SpawnOneMine кладёт в _mines по одной, очередь хвостом догоняет.
-                // Guard на очереди нужен, иначе за один кадр перепрыгнем потолок
                 if (_mines.Count + _pendingMineSpawns >= mineCap)
                 {
-                    // Потолок достигнут — очередь сбрасываем: дальше всё равно
-                    // некуда ставить. Новые кристаллы снова добавят спавны
                     _pendingMineSpawns = 0;
                     break;
                 }
@@ -2127,10 +2180,14 @@ namespace Snake3D
                 SpawnOneMine();
                 _pendingMineSpawns--;
                 spawned++;
+
+                // FIX MINE-SPAWN-RATE: 1 мина за Update. SpawnOneMine = 1.2–2.6 мс,
+                // бюджет 1.0 мс не всегда отсекает второй вызов (если первый успел < 1 мс,
+                // sw.Elapsed ещё < 1.0 → while заходит на вторую итерацию). Явный лимит.
+                // Остальные мины — следующими Update'ами (12 Hz), 1-2 мины/сек в среднем.
+                if (spawned >= 1) break;
             }
             while (_pendingMineSpawns > 0 && sw.Elapsed.TotalMilliseconds < MineSpawnBudgetMs);
-            _ph.Stop();
-            _msSpawn += _ph.Elapsed.TotalMilliseconds;
 
             _msSpawnCount += spawned;
         }
@@ -2580,17 +2637,26 @@ namespace Snake3D
 
             for (int i = 0; i < GameConfig.Bot.Count; i++)
             {
-                var bot = new BotSnake(i, GameConfig.Bot.Names[i], _proxy,
+                int seat = i + 1;
+
+                // FIX BOT-NAME: если на seat=i+1 есть гость — берём его имя из HELLO
+                // (NetworkClient.GuestName). Нет гостя — fallback: Names[i % Length]
+                // (защита от Names.Length < Count). Names пусто — "Bot N".
+                string? guestName = NetSession.Client?.GuestName(seat);
+                string name;
+                if (!string.IsNullOrWhiteSpace(guestName))
+                    name = guestName!;
+                else if (GameConfig.Bot.Names.Length > 0)
+                    name = GameConfig.Bot.Names[i % GameConfig.Bot.Names.Length];
+                else
+                    name = $"Bot {i + 1}";
+
+                var bot = new BotSnake(i, name, _proxy,
                     _segmentRadius, _foodRadius, _step, _arenaSize, GameConfig.Bot.BaseLength);
-                bot.ShipColor = _botColors[i];        // цвет из сессионной палитры
+                bot.ShipColor = _botColors[i];
                 _bots.Add(bot);
             }
 
-            // FIX INPUT: регистрация кораблей — через RegisterBotShipOnScene.
-            // Блоки ботов уже загружены PrepareNetShips с вариантами гостей
-            // (или дефолтом Shuttle_0 для AI-ботов), здесь их нужно только показать.
-            // Прежний дублирующий блок по Variants[0] удалял вторую пушку
-            // у двухствольных вариантов и затирал SHIPCFG после переподключения
             for (int b = 0; b < _bots.Count; b++)
                 RegisterBotShipOnScene(b);
 

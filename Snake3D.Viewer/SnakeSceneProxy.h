@@ -418,8 +418,9 @@ namespace Snake3DViewer
 			_weaponShells = new std::vector<Handle(AIS_Shape)>();
 
 			// Ореолы ботов: три пустых слота под каждого бота
-			_botShieldHalo = new std::vector<Handle(AIS_Shape)>(3);
-			_botBoostHalo = new std::vector<Handle(AIS_Shape)>(3);
+			const int kMaxBotSlots = 32;
+			_botShieldHalo = new std::vector<Handle(AIS_Shape)>(kMaxBotSlots);
+			_botBoostHalo = new std::vector<Handle(AIS_Shape)>(kMaxBotSlots);
 		}
 
 		//Под капотом:
@@ -2317,7 +2318,11 @@ namespace Snake3DViewer
 		// on=false — стирание. Позицию ведёт PlaceBotShip
 		void SetBotShipShield(int botId, bool on, double radius)
 		{
-			if (botId < 0 || botId >= (int)_botShieldHalo->size()) return;
+			if (botId < 0) return;
+			// Defensive: если botId выше размера — растянуть. Правка на будущее,
+			// если kMaxBotSlots=32 окажется мало.
+			if (botId >= (int)_botShieldHalo->size())
+				_botShieldHalo->resize(botId + 1, Handle(AIS_Shape)());
 
 			Handle(AIS_Shape)& halo = (*_botShieldHalo)[botId];
 			if (!on && halo.IsNull()) return;
@@ -2482,7 +2487,11 @@ namespace Snake3DViewer
 		// Ореол ускорения бота: сфера без клетки, оранжевый
 		void SetBotShipBoost(int botId, bool on, double radius)
 		{
-			if (botId < 0 || botId >= (int)_botBoostHalo->size()) return;
+			if (botId < 0) return;
+			// Defensive: если botId выше размера — растянуть. Правка на будущее,
+			// если kMaxBotSlots=32 окажется мало.
+			if (botId >= (int)_botBoostHalo->size())
+				_botBoostHalo->resize(botId + 1, Handle(AIS_Shape)());
 
 			Handle(AIS_Shape)& halo = (*_botBoostHalo)[botId];
 			if (!on && halo.IsNull()) return;
@@ -2531,10 +2540,18 @@ namespace Snake3DViewer
 						_aisContext()->Erase((*_botBoostHalo)[i], Standard_False);
 			}
 
+			// FIX BOT-SCALE: было resize(3) — захардкожено под Count=3.
+			// После ClearScene при 15 ботах вектор сжимался до 3, и следующий
+			// SetBotShipShield(botId=3..14) обращался к [3..14] на векторе
+			// размера 3 → access violation (ExecutionEngineException).
+			//
+			// Теперь: вектор сохраняет размер kMaxBotSlots (32) — совпадает с
+			// конструктором. Содержимое зануляем, размер не сжимаем.
+			const size_t kMaxBotSlots = 32;
 			_botShieldHalo->clear();
-			_botShieldHalo->resize(3);
+			_botShieldHalo->resize(kMaxBotSlots, Handle(AIS_Shape)());
 			_botBoostHalo->clear();
-			_botBoostHalo->resize(3);
+			_botBoostHalo->resize(kMaxBotSlots, Handle(AIS_Shape)());
 
 			_frameDirty++;
 		}
@@ -3755,16 +3772,21 @@ namespace Snake3DViewer
 			double fx, double fy, double fz,
 			double ux, double uy, double uz)
 		{
-			if (botId < 0 || botId > 3) return;
+			if (botId < 0 || botId > 15) return;
 
-			// Guard per-bot: у каждого бота своя ячейка статики. Общие статики
-			// не годятся — боты затирали друг друга, и корабль мог «исчезнуть»,
-			// если два бота попадали в одинаковый кадр.
-			static double s_last[4][9];
+			// FIX BOT-SCALE: было s_last[4][9] — на 4 бота. При Count=15 botId 4..14
+			// обращался к s_last[botId] ЗА ПРЕДЕЛЫ массива: guard-чтение из случайной
+			// памяти + запись 72 байт в случайное место → порча соседних статических
+			// полей (отсюда [Trsf] redraw=-1519253210) → ExecutionEngineException.
+			// kMaxBotSlots должен совпадать с конструктором _botShieldHalo/_botBoostHalo.
+			const int kMaxBotSlots = 32;
+			if (botId < 0 || botId >= kMaxBotSlots) return;
+
+			static double s_last[kMaxBotSlots][9];
 			static bool s_init = false;
 			if (!s_init)
 			{
-				for (int b = 0; b < 4; ++b)
+				for (int b = 0; b < kMaxBotSlots; ++b)
 					for (int k = 0; k < 9; ++k) s_last[b][k] = 1e9;
 				s_init = true;
 			}
@@ -3798,14 +3820,18 @@ namespace Snake3DViewer
 			const int base = 60 + botId * 10;
 			const int stride = 10;
 
-			for (NCollection_DataMap<int, Handle(AIS_Shape)>::Iterator it(*_shipParts);
-				it.More(); it.Next())
+			// FIX PERF-BOTSHIP: итерация по всей _shipParts (65 частей) × 15 ботов × 60 Hz
+			// = 58500 итераций/с. Прямой доступ по base+i через IsBound/Find (O(1) хэш) —
+			// 10 × 15 × 60 = 9000 → −85% нагрузки. [Trsf] прочие упадёт с 3000-4000
+			// обратно к ~1000, FPS перестанет проседать до 41.
+			for (int id = base; id < base + stride; ++id)
 			{
-				int id = it.Key();
-				if (id < base || id >= base + stride) continue;
+				if (!_shipParts->IsBound(id)) continue;
 				if (!_fitTrsf->IsBound(id)) continue;
+				Handle(AIS_Shape) part = _shipParts->Find(id);
+				if (part.IsNull()) continue;
 
-				it.Value()->SetLocalTransformation(head.Multiplied((*_fitTrsf)(id)));
+				part->SetLocalTransformation(head.Multiplied((*_fitTrsf)(id)));
 				_dbgTrsfOther++; _frameDirty++;
 			}
 
@@ -3828,7 +3854,7 @@ namespace Snake3DViewer
 		// сегменты (10000+botId*512 .. +IdStride-1) одним цветом палитры.
 		void SetBotColor(int botId, double r, double g, double b)
 		{
-			if (botId < 0 || botId > 3) return;
+			if (botId < 0 || botId > 15) return;
 			Quantity_Color col(r, g, b, Quantity_TOC_RGB);
 
 			// Только корпус: первый id блока корабля
@@ -3841,8 +3867,12 @@ namespace Snake3DViewer
 			}
 
 			// Сегменты — весь блок бота
+			// FIX BOT-COLOR-LEN: было +30, а Bot.MaxLength = 300. Хвост длиннее 30
+			// сегментов оставался старым цветом. segMax = segBase + Bot.MaxLength.
+			// Bot.MaxLength = 300 → цикл 300 итераций на бота × 15 = 4500/вызов.
+			// SetBotColor вызывается редко (спавн/подбор) — приемлемо.
 			const int segBase = 10000 + botId * 512;
-			const int segMax = segBase + 30;   // потолок длины: Bot.MaxLength
+			const int segMax = segBase + 300;   // Bot.MaxLength
 			for (int i = segBase; i < segMax; ++i)
 			{
 				if (i >= static_cast<int>(_snakeSegments->size())) continue;
