@@ -74,30 +74,26 @@ namespace Snake3D.Net
         // перекладывать в поле до сброса
         private int _framesAcc;
 
-        // FIX v9: период тика хоста приходит со снапшота; альфа считается
-        // от фактического интервала доставки (_arrGapMs). Часы рендера
-        // (_renderTimeMs/_prevSnapTimeMs) удалены — они вносили лаг и пилу
+        // FIX v9: период тика хоста приходит со снапшота. С FIX CLOCK альфа
+        // считается по игровым часам гостя (_hostMs), а не по интервалу доставки —
+        // дрожь доставки (зазоры 1–102 мс) больше не искажает скорость проигрывания
         private double _tickPeriodMs = 65.0;
         private double _curSnapTimeMs;          // игровое время хоста для HUD
         private bool _clockInit;
         private long _lastApplyArrMs;
 
-        // FIX CLOCK: игровые часы гостя, синхронизированные с хостом
+        // FIX CLOCK: игровые часы гостя, синхронизированные с хостом.
+        // _hostMs идёт со скоростью рендера и мягко подтягивается к игровому
+        // времени тиков; _tickMsPrev/_tickMsCur — границы текущего интервала
+        // интерполяции в игровых миллисекундах
         private double _hostMs;
         private double _tickMsPrev, _tickMsCur;
         private long _lastRenderNow;
+        private bool _clockSync;
 
-        // FIX v10: растянутый интервал интерполяции — потерянные тики
-        // (1–3 шт.) проигрываются сжато за один интервал доставки,
-        // вместо телепорта. Телепорт остаётся только для реальных обрывов
-        private double _spanMs;
-
-        // FIX ALPHA-NO-CLAMP: эффективный span для alpha. Растягивается при
-        // задержке снапшота, чтобы alpha не упиралась в 1.0 и не «застывала»
-        // на cur. Сбрасывается в Apply при приходе нового снапшота.
-        private double _spanEffective;
-
-        // FIX v6: реальный интервал прихода снапшотов (EMA) и счётчики перфа
+        // FIX v6: реальный интервал прихода снапшотов (EMA) и счётчики перфа.
+        // FIX CLOCK: EMA интервала доставки осталась только как диагностика —
+        // в расчёте альфы больше не участвует
         private long _lastArrWall;
         private double _arrGapMs;
         private double _frameEma, _spinEma;
@@ -146,7 +142,7 @@ namespace Snake3D.Net
             if (periodMs > 10f && periodMs < 500f) _tickPeriodMs = periodMs;
 
             if (_clockInit && tick < _lastTick)
-            {                
+            {
                 if (_lastTick - tick > 1000) _clockInit = false;   // рестарт хоста
                 else return;                                       // устаревший пакет — в мусор
             }
@@ -160,6 +156,9 @@ namespace Snake3D.Net
             _tickMsPrev = _clockInit ? _tickMsCur : hostTime - _tickPeriodMs;
             _tickMsCur = hostTime;
 
+            // FIX CLOCK: привязка игровых часов гостя. Первый снапшот или
+            // обрыв >12 тиков — жёсткая привязка (телепорт часов); в норме —
+            // мягкая подгонка на 8% за тик, чтобы не дёргать картинку
             if (!_clockSync || dTicks > 12)
             {
                 _hostMs = hostTime; _clockSync = true;   // привязка после обрыва
@@ -173,24 +172,19 @@ namespace Snake3D.Net
 
             // FIX LOSS: телепорт только при настоящем обрыве (>12 тиков).
             // FIX LOSS 2: потолок пропусков поднят 3 → 8 — в плохой среде
-            // теряются целые окна, интервал растягивается до 9 периодов
+            // теряются целые окна, интервал растягивается до 9 периодов.
+            // FIX CLOCK: при часах по тикам растяжение не нужно — потерянные
+            // тики покрыты span (tickMsCur - tickMsPrev), miss остался только
+            // для телеметрии [Miss]
             bool fresh = !_clockInit || dTicks > 12;
             int miss = dTicks > 0 ? Math.Min(8, Math.Max(0, dTicks - 1)) : 0;
-            // Дубль снапшота (dTicks==0) не ужимает растянутый интервал:
-            // prev=cur и так непрерывны, а span нужен прежний
-            if (dTicks > 0) _spanMs = _tickPeriodMs * (1 + miss);
 
             _missedTicksAcc += miss;
             if (miss > 0) _missedEvents++;
 
-            // FIX ARR-GAP-POISON: не обновлять EMA на дубликатах (keepalive во время
-            // паузы/смерти — tick тот же, dTicks==0) и на аномальных разрывах
-            // (>1.8× заявленного периода — пауза, обрыв, рестарт хоста).
-            //
-            // Раньше: keepalive-пакеты каждые 300мс уводили _arrGapMs в 300.
-            // span = max(tickPeriod, arrGap) = 300 → alpha не успевала дойти до 1.0
-            // за 78мс между снапшотами (только ~0.26), потом скачок вперёд при
-            // следующем приходе. Стриттер 1–2 сек после снятия паузы.
+            // FIX CLOCK: EMA интервала доставки — теперь только диагностика,
+            // на дубликатах (dTicks==0) и аномальных разрывах (>1.8× периода)
+            // не обновляется, чтобы не отравляться keepalive
             if (_lastArrWall > 0)
             {
                 double gap = arrivalMs - _lastArrWall;
@@ -450,7 +444,6 @@ namespace Snake3D.Net
             }
             _hasSnap = true;
             _appliesN++;
-            _spanEffective = 0;
         }
 
         // FIX CRYSTAL-DELTA: режимы секции — 0 нет изменений, 1 полный список,
@@ -540,7 +533,7 @@ namespace Snake3D.Net
             long now = Environment.TickCount64;
 
             // FIX DIAG: молчаливый разрыв теперь кричит в лог — поток стоит,
-            // а картинка заморожена (альфа упёрлась в потолок)
+            // а картинка заморожена
             if (_lastApplyArrMs > 0 && now - _lastApplyArrMs > 500 && now - _gapWarnLast > 2000)
             {
                 System.Diagnostics.Trace.WriteLine(
@@ -550,27 +543,25 @@ namespace Snake3D.Net
 
             var sw = System.Diagnostics.Stopwatch.StartNew();   // DIAG
 
-            // FIX ALPHA-NO-CLAMP: было Math.Min(1.0, sinceArr/span) — alpha упиралась
-            // в 1.0, cur показывался, ждал новый снапшот → «залетел вперёд». Потом
-            // новый снапшот — prev=cur, cur=new → «перерисовка назад».
-            // Теперь: _spanEffective растёт до sinceArr, alpha плавно тянется к 1.0,
-            // не застывает.
-            double tickSpan = _spanMs > 0 ? _spanMs : _tickPeriodMs;
-            double actualGap = _arrGapMs > 0 ? _arrGapMs : _tickPeriodMs;
-            double baseSpan = Math.Max(Math.Max(30.0, tickSpan), actualGap);
-            if (_spanEffective < baseSpan) _spanEffective = baseSpan;
+            // FIX CLOCK: альфа по игровым часам гостя, синхронизированным с хостом.
+            // Скорость проигрывания теперь ровно та, что на хосте: дрожь доставки
+            // (зазоры 1–102 мс) не растягивает и не сжимает интерполяцию.
+            // Замирание на alpha=1, пока хост не тикнул, — честное поведение:
+            // хост и сам не двигает мир между тиками. Потерянные тики покрыты
+            // span (tickMsCur - tickMsPrev) — проигрываются на правильной
+            // скорости без телепорта
+            double frameDt = _lastRenderNow > 0 ? now - _lastRenderNow : 16.7;
+            _lastRenderNow = now;
+            _hostMs += frameDt;
 
-
-
-            double sinceArr = now - _lastApplyArrMs;
-            double alpha = sinceArr / _spanEffective;
-            if (alpha > 1.0)
-            {
-                // Снапшот задержался — растягиваем span до sinceArr, alpha = 1.0
-                _spanEffective = sinceArr;
-                alpha = 1.0;
-            }
+            double span = Math.Max(1.0, _tickMsCur - _tickMsPrev);
+            double alpha = (_hostMs - _tickMsPrev) / span;
+            if (alpha > 1.0) alpha = 1.0;
             if (alpha < 0.0) alpha = 0.0;
+            // Хост молчит (смерть, пауза, обрыв) — часы останавливаем на
+            // cur + период, чтобы _hostMs не разбегался с игровым временем.
+            // После возобновления потока мягкая подгонка в Apply догонит
+            if (_hostMs > _tickMsCur + _tickPeriodMs) _hostMs = _tickMsCur + _tickPeriodMs;
 
             // FIX v4: датчик — «применено/с» это главный маркер:
             // если применений меньше ~14, Apply недодаёт снапшотов — виноват путь
