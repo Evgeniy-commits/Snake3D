@@ -134,9 +134,15 @@ namespace Snake3D
 
             DarkTitle.Apply(this);
             InitializeComponent();
+            NetSession.WarmUpRelay();   // FIX DISCOVER: ищем релей фоном, UI не замерзает
             Loaded += SnakeView_Loaded;
             Unloaded += SnakeView_Unloaded;
             Deactivated += SnakeView_Deactivated;
+            _ = Task.Run(async () =>
+            {
+                await Task.Delay(2000);
+                System.Diagnostics.Trace.WriteLine($"[Net] Relay selected: {NetSession.RelayHost}");
+            });
         }
 
         //Порядок инициализации важен и всегда одинаков:
@@ -328,6 +334,7 @@ namespace Snake3D
                     NetSession.Client.SnapshotReceived += OnSnapshotReceived;
                     NetSession.Client.RoomClosed += OnRoomClosed;
                     NetSession.Client.ShipConfigReceived += OnShipConfig;   // FIX SHIP
+                    NetSession.Client.PauseChanged += OnHostPauseChanged;   // FIX PAUSE
                 }
 
                 // Клавиатура та же, что у хоста: обработчик сам шлёт пакеты гостю
@@ -1003,6 +1010,12 @@ namespace Snake3D
                         _game.TogglePause();                          // паузим, если игра шла
                     }
 
+                    // FIX PAUSE: гость должен знать, что хост в меню —
+                    // иначе его часы экстраполируют и мир улетает за стену
+                    bool wasNetPause = NetSession.Role == NetRole.Host && _game.IsRunning;   // FIX PAUSE
+                    if (wasNetPause)
+                        BroadcastPause(1);
+
                     if (canMenu)
                     {
                         // игра ещё не стартовала — показываем полное меню (можно выбрать режим),
@@ -1016,6 +1029,11 @@ namespace Snake3D
                         menu.ShowDialog();
 
                         Audio.Service.StopMenuMusic();   // меню закрылось — тема уходит в любом случае
+
+                        // FIX PAUSE: снятие паузы в сети — во всех исходах, кроме «Выход»
+                        // (при Close() сессия умрёт, гостю пауза уже не нужна)
+                        if (wasNetPause && !menu.ExitRequested)
+                            BroadcastPause(0);
 
                         if (menu.DialogResult == true)
                         {
@@ -1570,6 +1588,7 @@ namespace Snake3D
                     NetSession.Client.RoomClosed -= OnRoomClosed;
                     NetSession.Client.GuestAdded -= OnGuestAdded;
                 }
+                NetSession.Client.PauseChanged -= OnHostPauseChanged;
             }
             _hud?.Close();
             _hud = null;
@@ -1859,6 +1878,7 @@ namespace Snake3D
             _netGuest = false;
             NetSession.Role = NetRole.None;
             NetSession.MySeat = -1;
+            NetSession.ResetRelay();   // FIX DISCOVER: при смене сети следующий коннект переищет релей
             _netL = _netR = _netU = _netD = false;
 
             _hud?.ShowCrosshair(false);   // FIX CROSSHAIR: перекрестье гасим до MessageBox
@@ -1868,6 +1888,27 @@ namespace Snake3D
                 MessageBox.Show("Хост закрыл игру", "Сеть");
                 Close();
             }));
+        }       
+
+        // FIX PAUSE: хост поставил/снял паузу
+        private void BroadcastPause(byte state)
+        {
+            var w = new LiteNetLib.Utils.NetDataWriter();
+            w.Put(NetTags.PAUSE);
+            w.Put(state);
+            // ReliableOrdered: пауза — редкое событие, потерять её нельзя
+            // (гость замер бы на alpha=1,50 без всякого объяснения)
+            NetSession.Client?.Broadcast(w, DeliveryMethod.ReliableOrdered);
+        }
+
+        // FIX PAUSE: хост поставил/снял паузу
+        private void OnHostPauseChanged(bool paused)
+        {
+            Dispatcher.BeginInvoke(() =>
+            {
+                _shadow?.SetPaused(paused);
+                StatusText.Text = paused ? "ПАУЗА: хост в меню" : "";
+            });
         }
     }
 }

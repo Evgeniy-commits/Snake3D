@@ -27,6 +27,10 @@ namespace Snake3D.Net
         // ── интерполяция ──        
         private bool _hasSnap, _firstSnapDone;
 
+        // FIX PAUSE: хост на паузе — часы гостя стоят, рендер держит последний снапшот
+        public volatile bool HostPaused;
+        public void SetPaused(bool paused) => HostPaused = paused;
+
         // игрок-хост
         private readonly List<Pnt> _pPrev = new(), _pCur = new();
         private Pnt _pPosPrev, _pPosCur, _pFPrev, _pFCur, _pUPrev, _pUCur;
@@ -140,6 +144,10 @@ namespace Snake3D.Net
         // вызова, в расчёте не участвует
         public void Apply(byte[] data, long arrivalMs)
         {
+            // FIX APPLY-DIAG: из чего состоит Apply — парсинг или мутация прокси
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            double proxyMs = 0.0;   // суммарное время всех мутаций _p за это применение
+
             var r = new NetDataReader(data);
 
             int tick = r.GetInt();
@@ -216,6 +224,9 @@ namespace Snake3D.Net
             int hHealth = r.GetByte(); int hScore = r.GetShort(); int hAmmo = r.GetByte();
             bool hShield = (hFlags & 1) != 0; bool hBoost = (hFlags & 2) != 0;
 
+            // FIX APPLY-DIAG: чистый парсинг заголовка + игрока
+            double parseMs = sw.Elapsed.TotalMilliseconds;
+
             if (fresh)
             {
                 _pPrev.Clear(); _pPrev.AddRange(pSegs);
@@ -246,6 +257,8 @@ namespace Snake3D.Net
                         // (позиция респавна может быть далеко от места смерти).
                         _camSnapped = false;
                     }
+                    // FIX APPLY-DIAG: мутации прокси при смерти бота
+                    double ts0 = sw.Elapsed.TotalMilliseconds;
                     if (_bots.TryGetValue(id, out var dead))
                     {
                         int baseSlot = 10000 + id * 512;
@@ -262,6 +275,7 @@ namespace Snake3D.Net
                     _p.SetBotShipBoost(id, false, 0.0);
 
                     _p.PlaceBotShip(id, 0, -10000.0, 0, 0, 1, 0, 0, 0, 1);
+                    proxyMs += sw.Elapsed.TotalMilliseconds - ts0;
                     continue;
                 }
 
@@ -340,17 +354,36 @@ namespace Snake3D.Net
             }
 
             // ── еда и объекты: статичные списки, ставим сразу ──
+            // FIX APPLY-DIAG 2: какая именно секция съедает прокси-время
+            double qx1 = sw.Elapsed.TotalMilliseconds;
             ApplyCrystalSection(r);
+            double tCry = sw.Elapsed.TotalMilliseconds - qx1;
+
+            double qx2 = sw.Elapsed.TotalMilliseconds;
             ApplyList(r, _p.ClearMines,
                 (i, q) => _p.AddMineAt(i, q.X, q.Y, q.Z, _t.SegmentRadius), ref _mines);
+            double tMines = sw.Elapsed.TotalMilliseconds - qx2;
+
+            double qx3 = sw.Elapsed.TotalMilliseconds;
             ApplyList(r, _p.ClearSuperCrystals,
                 (i, q) => _p.AddSuperCrystalAt(q.X, q.Y, q.Z, _t.SuperRadius), ref _supers);
+            double tSup = sw.Elapsed.TotalMilliseconds - qx3;
+
+            double qx4 = sw.Elapsed.TotalMilliseconds;
             ApplyList(r, _p.RemoveShield,
                 (i, q) => _p.AddShieldAt(q.X, q.Y, q.Z, _t.ShellRadius), ref _shields);
             ApplyList(r, _p.RemoveBoost,
                 (i, q) => _p.AddBoostAt(q.X, q.Y, q.Z, _t.ShellRadius), ref _boosts);
             ApplyList(r, _p.RemoveWeapon,
                 (i, q) => _p.AddWeaponAt(q.X, q.Y, q.Z, _t.PickupSize), ref _weapons);
+            double tMisc = sw.Elapsed.TotalMilliseconds - qx4;
+
+            proxyMs += sw.Elapsed.TotalMilliseconds - qx1;
+
+            if (tCry + tMines + tSup + tMisc > 3.0)
+                System.Diagnostics.Trace.WriteLine(
+                    $"[ApplySec] крист={tCry:F1} | мины={tMines:F1} | супер={tSup:F1} | прочее={tMisc:F1} мс");
+
 
             // ── снаряды: читаем в буферы, движение — в TickRender ──
             int projCount = r.GetInt();
@@ -359,10 +392,13 @@ namespace Snake3D.Net
             for (int i = 0; i < projCount; i++) { projPos.Add(ReadPoint(r)); projDir.Add(ReadByteVec(r)); }
             if (projCount != _projCountPrev)
             {
+                // FIX APPLY-DIAG: перестройка снарядов в прокси — редкая, но тяжёлая
+                double ts2 = sw.Elapsed.TotalMilliseconds;
                 _p.ClearProjectiles();
                 for (int i = 0; i < projCount; i++)
                     _p.AddProjectileAt(i, projPos[i].X, projPos[i].Y, projPos[i].Z,
                                        projDir[i].X, projDir[i].Y, projDir[i].Z, _t.ProjectileSize);
+                proxyMs += sw.Elapsed.TotalMilliseconds - ts2;
             }
             _projCountPrev = projCount;
             _projPosPrev.Clear(); _projPosPrev.AddRange(_projPosCur);
@@ -393,9 +429,18 @@ namespace Snake3D.Net
                     }
                 }
             }
-            if (!labOpen && _labBuilt) { _p.CloseLabyrinth(); _labBuilt = false; _labRingsPrev = -1; }
+            if (!labOpen && _labBuilt)
+            {
+                // FIX APPLY-DIAG: закрытие лабиринта
+                double ts3 = sw.Elapsed.TotalMilliseconds;
+                _p.CloseLabyrinth();
+                proxyMs += sw.Elapsed.TotalMilliseconds - ts3;
+                _labBuilt = false; _labRingsPrev = -1;
+            }
             if (labOpen && (!_labBuilt || rings.Count != _labRingsPrev))
             {
+                // FIX APPLY-DIAG: постройка лабиринта — редкая, но тяжёлая
+                double ts4 = sw.Elapsed.TotalMilliseconds;
                 _p.BeginLabyrinth(rings.Count);
                 for (int i = 0; i < rings.Count; i++)
                 {
@@ -403,6 +448,7 @@ namespace Snake3D.Net
                     _p.AddLabRing(i, q.X, q.Y, q.Z, d.X, d.Y, d.Z);
                 }
                 _p.FinishLabyrinth();
+                proxyMs += sw.Elapsed.TotalMilliseconds - ts4;
                 _labBuilt = true; _labRingsPrev = rings.Count;
             }
 
@@ -456,6 +502,13 @@ namespace Snake3D.Net
             }
             _hasSnap = true;
             _appliesN++;
+
+            // FIX APPLY-DIAG: итог по применению. Печатаем только дорогие —
+            // иначе зальём вывод мусором на здоровых тиках
+            double totalMs = sw.Elapsed.TotalMilliseconds;
+            if (totalMs > 5)
+                System.Diagnostics.Trace.WriteLine(
+                    $"[Apply] всего={totalMs:F1} | парс={parseMs:F1} | прокси={proxyMs:F1} | буферы={totalMs - parseMs - proxyMs:F1} мс");
         }
 
         // FIX CRYSTAL-DELTA: режимы секции — 0 нет изменений, 1 полный список,
@@ -464,6 +517,11 @@ namespace Snake3D.Net
         // Формат зеркалит WriteCrystals на хосте — менять только синхронно!
         private readonly List<int> _crystalOrder = new();
         private readonly Dictionary<int, int> _crystalIdToIndex = new();
+
+        // FIX CRYSTAL-GUARD: буферы для чтения полного списка — переиспользуемые,
+        // без аллокаций на каждое применение
+        private int[] _guardIds = new int[512];
+        private Pnt[] _guardPts = new Pnt[512];
 
         private void ApplyCrystalSection(NetDataReader r)
         {
@@ -476,16 +534,48 @@ namespace Snake3D.Net
             if (mode == 1)
             {
                 // Полный список: полный сброс + перестройка
+                // FIX CRYSTAL-GUARD: хост повторяет полный список (страховка от
+                // потерь). Повторная перестройка 200 форм — 26 мс на каждое
+                // применение. Читаем список в буфер, сравниваем состав и позиции
+                // с текущим состоянием: совпало — прокси не трогаем вовсе
+                int n = r.GetInt();
+                if (n > _guardIds.Length)
+                {
+                    _guardIds = new int[n];
+                    _guardPts = new Pnt[n];
+                }
+
+                bool same = n == _crystalOrder.Count;
+                for (int i = 0; i < n; i++)
+                {
+                    int id = r.GetInt();
+                    var pos = ReadPoint(r);
+                    _guardIds[i] = id;
+                    _guardPts[i] = pos;
+
+                    if (same)
+                    {
+                        if (!_crystalIdToIndex.TryGetValue(id, out int idx))
+                            same = false;
+                        else
+                        {
+                            var c = _crystalById[id];
+                            if (c.X != pos.X || c.Y != pos.Y || c.Z != pos.Z)
+                                same = false;
+                        }
+                    }
+                }
+                if (same) return;   // FIX CRYSTAL-GUARD: список не изменился — перестройка не нужна
+
                 _crystalById.Clear();
                 _crystalOrder.Clear();
                 _crystalIdToIndex.Clear();
                 _p.ClearCrystals();
 
-                int n = r.GetInt();
                 for (int i = 0; i < n; i++)
                 {
-                    int id = r.GetInt();
-                    var pos = ReadPoint(r);
+                    int id = _guardIds[i];
+                    var pos = _guardPts[i];
                     _crystalById[id] = pos;
                     _crystalOrder.Add(id);
                     _crystalIdToIndex[id] = i;
@@ -546,7 +636,7 @@ namespace Snake3D.Net
 
             // FIX DIAG: молчаливый разрыв теперь кричит в лог — поток стоит,
             // а картинка заморожена
-            if (_lastApplyArrMs > 0 && now - _lastApplyArrMs > 500 && now - _gapWarnLast > 2000)
+            if (_lastApplyArrMs > 0 && now - _lastApplyArrMs > 500 && now - _gapWarnLast > 2000 && !HostPaused)
             {
                 System.Diagnostics.Trace.WriteLine(
                     $"[Net←] поток встал: {now - _lastApplyArrMs} мс без снапшотов");
@@ -564,6 +654,17 @@ namespace Snake3D.Net
             // скорости без телепорта
             double frameDt = _lastRenderNow > 0 ? now - _lastRenderNow : 16.7;
             _lastRenderNow = now;
+
+            // FIX PAUSE: пока хост на паузе — часы гостя не идут. Без этого гость
+            // экстраполирует до капа и рисует ботам «полёт в стену», а при возврате
+            // всё дёргается назад. При снятии паузы большой err в Apply даст
+            // грубый перескок часов — скачок вернёт картинку в реальность
+            if (HostPaused)
+            {
+                if (_hostMs > _tickMsCur) _hostMs = _tickMsCur;
+                frameDt = 0;
+            }
+
             _hostMs += frameDt;
 
             double span = Math.Max(1.0, _tickMsCur - _tickMsPrev);

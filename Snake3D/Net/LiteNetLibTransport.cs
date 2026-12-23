@@ -15,6 +15,11 @@ namespace Snake3D.Net
 
         private long _lastPollMs;
 
+        // FIX THREAD: Send зовётся из UI-потока, PollEvents — из фонового.
+        // LiteNetLib не обещает потокобезопасность — отправку уводим в PollLoop
+        private readonly System.Collections.Concurrent.ConcurrentQueue<(byte[] data, bool reliable)>
+            _outQueue = new();
+
         public event Action? Connected;
         public event Action<string>? Disconnected;
         public event Action<byte[]>? Received;
@@ -92,14 +97,17 @@ namespace Snake3D.Net
                 _lastPollMs = now;
 
                 _net.PollEvents();
+
+                while (_outQueue.TryDequeue(out var item))
+                    _server?.Send(item.data, item.reliable
+                        ? DeliveryMethod.ReliableOrdered
+                        : DeliveryMethod.Unreliable);
+
                 Thread.Sleep(10);
             }
         }
 
-        public void Send(byte[] data, bool reliable) =>
-            _server?.Send(data, reliable
-                ? DeliveryMethod.ReliableOrdered
-                : DeliveryMethod.Unreliable);
+        public void Send(byte[] data, bool reliable) => _outQueue.Enqueue((data, reliable));
 
         // ← FIX: пусто — поллинг теперь живёт в фоновом потоке,
         // интерфейсный метод оставлен для совместимости

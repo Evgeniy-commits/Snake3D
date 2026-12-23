@@ -132,6 +132,7 @@ namespace Snake3D
             NetYawRate = 0; NetPitchRate = 0;
             RegisterInProxy();
             _proxy.SetBotColor(Id, TailColor[0], TailColor[1], TailColor[2]);
+            _brain.Reset();
         }
 
         private void RegisterInProxy()
@@ -217,24 +218,41 @@ namespace Snake3D
             PrevForward = Forward;
             PrevUp = Up;
 
+            // FIX CLAMP: гость может прислать любую скорость — клампим к тем же
+            // константам, что у игрока, иначе чужой бот манёвреннее человека
+            double maxNetTurn = Bot.TurnDegPerSecond * (Math.PI / 180);
+            NetYawRate = Math.Clamp(NetYawRate, -maxNetTurn, maxNetTurn);
+            NetPitchRate = Math.Clamp(NetPitchRate, -maxNetTurn, maxNetTurn);
+
             // 1. Куда летим: у гостевого бота рулит только сетевой ввод.
             // Мозг перезаписывает Forward каждый тик — поэтому полностью в стороне
             if (NetControlled)
             {
                 Vector3D upRef = Math.Abs(Forward.Z) > 0.999 ? new Vector3D(0, 1, 0) : new Vector3D(0, 0, 1);
 
-                // Тап 90°: оси ЛОКАЛЬНЫЕ. Прежняя версия через Asin(|cross|) врала
-                // на доворотах больше 90° — накопительный крен («бочка»)
+                // FIX AXIS: тап 90° на локальных осях — как в NetControlled-ветке.
+                // Раньше здесь была мировая upRef: один и тот же тап гостя давал
+                // разный поворот до и после захвата бота
                 if (NetTurn != 0)
                 {
                     switch (NetTurn)
                     {
-                        case 1: Forward = Vector3D.CrossProduct(Up, Forward).Normalized(); break; // влево
-                        case 2: Forward = Vector3D.CrossProduct(Forward, Up).Normalized(); break; // вправо
+                        case 1: Forward = Vector3D.CrossProduct(Up, Forward).Normalized(); break;
+                        case 2: Forward = Vector3D.CrossProduct(Forward, Up).Normalized(); break;
                         case 3: Forward = Up.Normalized(); break;
                         case 4: Forward = Up.Normalized() * -1.0; break;
                     }
                     NetTurn = 0;
+
+                    // Up перпендикулярен новому курсу — та же гигиена, что в NetControlled
+                    double dUpT = Vector3D.DotProduct(Up, Forward);
+                    Up = (Up - Forward * dUpT).Normalized();
+                    if (Up.Length < 1e-6)
+                    {
+                        Vector3D axisRef = Math.Abs(Forward.Z) > 0.9 ? new Vector3D(0, 1, 0) : new Vector3D(0, 0, 1);
+                        double dRef = Vector3D.DotProduct(axisRef, Forward);
+                        Up = (axisRef - Forward * dRef).Normalized();
+                    }
                 }
 
                 // Плавный поворот: рысканье вокруг СОБСТВЕННОГО Up.

@@ -19,6 +19,7 @@ namespace Snake3D.Net
         // Пакет: byte count, затем пары (byte seat, byte shipIndex)
         public const byte SHIPCFG = 21;
         public const byte OPTS = 22;   // настройки игры хоста → гостям
+        public const byte PAUSE = 23;   // хост → гостям: 1 байт, 1 = пауза, 0 = играем
     }
 
     // Коды действий в пакете INPUT
@@ -76,6 +77,7 @@ namespace Snake3D.Net
         public event Action<string>? RelayDisconnected;
         public event Action? RoomCreated;
         public event Action? RoomNotFound;
+        public event Action<bool>? PauseChanged;
         public event Action<int>? WelcomeReceived;
         public event Action<string>? GuestJoined;
         public event Action? RoomClosed;
@@ -233,7 +235,12 @@ namespace Snake3D.Net
                     break;
 
                 case NetTags.ROOM_NOT_FOUND:
+                    _helloPending = 0;
                     RoomNotFound?.Invoke();
+                    break;
+
+                case NetTags.PAUSE:
+                    PauseChanged?.Invoke(r.GetByte() != 0);
                     break;
 
                 case NetTags.ROOM_CLOSED:

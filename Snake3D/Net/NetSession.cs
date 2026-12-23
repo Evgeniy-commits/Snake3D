@@ -40,25 +40,29 @@ namespace Snake3D.Net
         public const string Key = "snake3d-v1";
 
         private static string? _relayHost;
+        private static Task<string?>? _discoveryTask;
+
+        // FIX DISCOVER: обнаружение релея — фоном, чтобы UI не замерзал на 1.5 с
+        public static void WarmUpRelay()
+        {
+            _discoveryTask ??= Task.Run(() => DiscoverRelay(1500) ?? RelayInternet);
+        }
+
         public static string RelayHost
         {
             get
             {
-                if (_relayHost == null)
-                {
-                    _relayHost = DiscoverRelay(1500);
-                    if (_relayHost == null) _relayHost = RelayInternet;
-                    Console.WriteLine($"[Net] Relay selected: {_relayHost}");
-                }
-                return _relayHost;
+                WarmUpRelay();
+                return _discoveryTask!.GetAwaiter().GetResult();
             }
         }
 
-        private static string PickRelay()
+        // FIX DISCOVER: кэш релея переживает смену сети — сбрасываем при обрыве,
+        // следующий коннект переищет (LAN → интернет или наоборот)
+        public static void ResetRelay()
         {
-            var local = DiscoverRelay(1500);
-            if (local != null) return local;
-            return RelayInternet;
+            _relayHost = null;
+            _discoveryTask = null;
         }
 
         private static string? DiscoverRelay(int timeoutMs)

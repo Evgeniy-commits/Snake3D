@@ -28,7 +28,7 @@ namespace Snake3D.Net
 
         public static void ReportAttack(int victimSeat, Vector3D dir, Point3D from)
         {
-            if (_attacks.Count >= 16) return;   // пачка выстрелов — ограничиваем
+            if (_attacks.Count >= 16) _attacks.RemoveAt(0);   // старейший — наружу, свежие ценнее
             _attacks.Add(new AttackEvent { VictimSeat = (byte)victimSeat, Dir = dir, From = from });
         }
 
@@ -283,7 +283,11 @@ namespace Snake3D.Net
                 if (!_crystalSent.TryGetValue(kv.Key, out var p) ||
                     p.X != kv.Value.X || p.Y != kv.Value.Y || p.Z != kv.Value.Z) addN++;
 
-            bool full = _crystalSent.Count == 0 || _ticksSinceCrystalFull >= 30 ||
+            // FIX CRYSTAL-FULL: 30 тиков (2 с) — слишком часто для канала с потерями:
+            // каждые 2 с полный список едет чанками, потерянный чанк вынуждает
+            // гостя честную перестройку 200 форм. 180 тиков (12 с) — ресинк
+            // остаётся, но реже; дельта повторяется дольше (см. ниже)
+            bool full = _crystalSent.Count == 0 || _ticksSinceCrystalFull >= 180 ||
                         addN + remN > _crystalCur.Count / 2;
 
             // FIX CRYSTAL-JITTER: диагностика churn — сколько позиций меняется за тик
@@ -344,7 +348,7 @@ namespace Snake3D.Net
                     _crystalSent = new Dictionary<int, (double X, double Y, double Z)>(_crystalCur);
                     _lastRem.Clear(); _lastRem.AddRange(rem);
                     _lastAdd.Clear(); _lastAdd.AddRange(add);
-                    _crystalResendLeft = 3;
+                    _crystalResendLeft = 8;
                 }
                 else _crystalResendLeft--;
             }

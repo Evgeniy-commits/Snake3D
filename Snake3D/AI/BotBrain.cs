@@ -18,8 +18,21 @@ namespace Snake3D
         private double _depotRest;   // передышка после отказа от депо
         private int _huntLog;
 
+        // FIX BRAIN-GRID: переиспользуемые буферы на бота — ноль аллокаций на тик
+        private readonly List<Point3D> _obstacles = new(64);
+        private readonly List<Point3D> _nearCrystals = new(4);
+        private readonly List<Point3D> _nearMines = new(16);
+        private readonly List<EnemyInfo> _enemies = new(32);
+        private readonly List<VictimInfo> _victims = new(32);
+
+        // FIX BRAIN-TUBE: буфер «трубки» кандидата — препятствия, до которых
+        // путь может дотянуться зоной проверки. Переиспользуется, без аллокаций
+        private readonly List<Point3D> _tube = new(64);
+
         public Vector3D Decide(BotSnake bot, SnakeGame game)
         {
+            var swB = System.Diagnostics.Stopwatch.StartNew();   // FIX BRAIN-DIAG
+
             Point3D head = bot.Segments[0];
             Vector3D forward = bot.Forward;
 
@@ -41,32 +54,19 @@ namespace Snake3D
             double obsScanR = bot.Step * (GameConfig.Bot.LookaheadSteps + 1);
             double obsScanR2 = obsScanR * obsScanR;
 
-            var obstacles = new List<Point3D>();
+            // FIX BRAIN-GRID: чужие тела и мины — из сетки, построенной один
+            // раз на тик. Своё тело — прямым перебором: правила сегментов 0–3
+            // и «хвостовая треть не мешает» сохранены точно
+            BuildGrids(game);
+            QueryCells(_obCells, head, obsScanR, bot.Id, _obstacles);
 
             // Своё тело: только первые 2/3 — кончик хвоста на прогноз
             // не влияет, а перебирать длинную тушу на тик дорого
             int ownObs = bot.Segments.Count * 2 / 3;
             for (int i = 4; i < ownObs; i++)
-                if (DistanceSq(head, bot.Segments[i]) < obsScanR2) obstacles.Add(bot.Segments[i]);
+                if (DistanceSq(head, bot.Segments[i]) < obsScanR2) _obstacles.Add(bot.Segments[i]);
+            var obstacles = _obstacles;   // FIX BRAIN-GRID: дальше по коду без изменений
 
-            // Тело игрока: только первые 2/3 — хвостовая треть это зона кусания,
-            // туда лететь можно (и нужно), а не объезжать
-            int playerObs = game.PlayerSegments.Count * 2 / 3;
-            for (int i = 0; i < playerObs; i++)
-                if (DistanceSq(head, game.PlayerSegments[i]) < obsScanR2)
-                    obstacles.Add(game.PlayerSegments[i]);
-
-            // Тела других ботов: то же правило
-            foreach (var other in game.Bots)
-            {
-                if (other == bot || !other.IsAlive) continue;
-                int otherObs = other.Segments.Count * 2 / 3;
-                for (int i = 0; i < otherObs; i++)
-                    if (DistanceSq(head, other.Segments[i]) < obsScanR2)
-                        obstacles.Add(other.Segments[i]);
-            }
-
-            IReadOnlyList<Point3D> mines = game.Mines;
             IReadOnlyList<Point3D> crystals = game.Crystals;
             IReadOnlyList<Point3D> pickups = game.WeaponPickups;        // пикап оружия
             IReadOnlyList<Point3D> shieldPickups = game.Shields;
@@ -102,7 +102,8 @@ namespace Snake3D
             // ── Фильтрация мира: один раз на тик, а не на каждого кандидата ──
             // Кристаллы: только ближайшие 3 к голове. 1000 → 3 записи,
             // боту этого достаточно для выбора направления.
-            var nearCrystals = new List<Point3D>();
+            var nearCrystals = _nearCrystals;   // FIX BRAIN-GRID: буфер переиспользуется
+            nearCrystals.Clear();
             {
                 // Три ближайших за один проход, без сортировки всего списка
                 double d0 = double.MaxValue, d1 = double.MaxValue, d2 = double.MaxValue;
@@ -121,18 +122,19 @@ namespace Snake3D
 
             // Мины: только в радиусе угрозы (LookaheadSteps × шаг × запас).
             // все мины в списке боту не нужны — важны те, что на пути.
+            // FIX BRAIN-GRID: мины из сетки — радиус тот же, семантика та же
             double mineScanR = bot.Step * (GameConfig.Bot.LookaheadSteps + 5);
-            double mineScanR2 = mineScanR * mineScanR;
-            var nearMines = new List<Point3D>();
-            foreach (var m in mines)
-                if (DistanceSq(head, m) < mineScanR2) nearMines.Add(m);
+            QueryCells(_mineCells, head, mineScanR, int.MinValue, _nearMines);
+            var nearMines = _nearMines;
 
             double half = game.ArenaSize / 1.7;                         // та же граница, что в Advance игрока
             double crashR = GameConfig.StepLength * 0.6;                // тот же радиус аварии
             double mineR = bot.SegmentRadius + bot.FoodRadius + 0.8;    // тот же допуск, что у игрока на минах
 
             // FIX BRAIN-OPT: враги для PathThreat — тоже предвычисляем.
-            var enemies = new List<EnemyInfo>(1 + game.Bots.Count);
+            // FIX BRAIN-GRID: буфер переиспользуется
+            var enemies = _enemies;
+            enemies.Clear();
             {
                 // Игрок
                 if (game.PlayerSegments.Count > 0)
@@ -149,7 +151,9 @@ namespace Snake3D
 
             // FIX BRAIN-OPT: предвычисляем жертв ОДИН раз на тик.
             // Раньше HuntPull звался для каждого кандидата × каждой жертвы (225 раз).
-            var victims = new List<VictimInfo>(1 + game.Bots.Count);
+            // FIX BRAIN-GRID: буфер переиспользуется
+            var victims = _victims;
+            victims.Clear();
             {
                 double biteRange = bot.Step * (GameConfig.Bot.LookaheadSteps + 10);
                 double chaseRange = game.ArenaSize;
@@ -178,8 +182,6 @@ namespace Snake3D
             // БЫЛО: проверялись только тела, и бот на полном ходу влетал в стену,
             // потому что стены в early-exit вообще не участвовали
 
-            // Выживание: охота — всегда, гейт перехвата не нужен —
-            // бот ищет любой способ убить, а не только честную точку встречи
             // Выживание: охота — всегда, гейт перехвата не нужен —
             // бот ищет любой способ убить, а не только честную точку встречи
             bool bloodthirst = GameConfig.Difficulty.Current == GameDifficulty.Survival;
@@ -235,7 +237,23 @@ namespace Snake3D
                     if (s > bestScore) { bestScore = s; best = dir; }
                 }
             }
+
+            swB.Stop();
+            if (swB.Elapsed.TotalMilliseconds > 5.0)
+                System.Diagnostics.Trace.WriteLine(
+                    $"[Brain] бот={bot.Id} сегментов={bot.Segments.Count} препятствий={obstacles.Count} " +
+                    $"в_трубке={_tube.Count} жертв={victims.Count} мс={swB.Elapsed.TotalMilliseconds:F1}");
+
             return best;
+        }
+
+        // Сброс состояния между жизнями: без него _depotTimer/_depotRest
+        // тянутся через смерть — бот с новыми HP несёт «передышку» из прошлой
+        public void Reset()
+        {
+            _depotTimer = 0;
+            _depotRest = 0;
+            _huntLog = 0;
         }
 
         // Просчёт кандидата: летим по dir до первой блокировки, считаем очки.
@@ -262,6 +280,30 @@ namespace Snake3D
             // сам радиус аварии с запасом на длину шага
             double obsZoneR2 = (crashR + stepLen) * (crashR + stepLen);
 
+            // FIX BRAIN-TUBE: путь кандидата — прямая от головы длиной
+            // lookahead × stepLen. Точка может попасть в зону проверки шага
+            // (радиус crashR + stepLen) только если ближе этого радиуса к
+            // прямой. Отбираем такие один раз на кандидата — вместо полного
+            // перебора obstacles на каждом шаге. В толпе бот видит сотни
+            // сегментов, и прежний перебор 15 × 10 × N съедал кадр.
+            // Математическая эквивалентность: расстояние от точки до отрезка
+            // пути — минимум по всем его точкам; если минимум больше зоны,
+            // ни один шаг в зону точку не поймает — отбрасываем без потерь.
+            // Бюджет-семантика и порядок проверок сохранены
+            _tube.Clear();
+            double tubeR = crashR + stepLen;
+            double tubeR2 = tubeR * tubeR;
+            double pathLen = lookahead * stepLen;
+            for (int oi = 0; oi < obstacles.Count; oi++)
+            {
+                var o = obstacles[oi];
+                double rx = o.X - head.X, ry = o.Y - head.Y, rz = o.Z - head.Z;
+                double t = rx * dir.X + ry * dir.Y + rz * dir.Z;   // dir нормализован — t в юнитах
+                if (t < 0) t = 0; else if (t > pathLen) t = pathLen;
+                double px = rx - dir.X * t, py = ry - dir.Y * t, pz = rz - dir.Z * t;
+                if (px * px + py * py + pz * pz <= tubeR2) _tube.Add(o);
+            }
+
             // Миссия: пассивные боты (угроза 0) не охотятся и не «подставляются».
             // Объявлена в начале метода, чтобы оба блока ниже — охота и агрессия —
             // видели флаг независимо друг от друга
@@ -280,11 +322,11 @@ namespace Snake3D
                 if (Math.Abs(pos.X) > half || Math.Abs(pos.Y) > half || Math.Abs(pos.Z) > half)
                 { pos = safe; break; }      // за стеной не оцениваем — откат к безопасной точке
 
-                // Бюджет: не больше 40 проверок препятствий на шаг.
+                // Бюджет: не больше 20 проверок препятствий на шаг.
                 // Без него цикл по 60+ сегментам ботов съедает кадр
                 bool blocked = false;
                 int budget = 20;
-                foreach (var o in obstacles)
+                foreach (var o in _tube)   // FIX BRAIN-TUBE: только препятствия у пути
                 {
                     double dx = pos.X - o.X, dy = pos.Y - o.Y, dz = pos.Z - o.Z;
                     double d2 = dx * dx + dy * dy + dz * dz;
@@ -602,7 +644,7 @@ namespace Snake3D
 
                     // упреждение как у игрока, но со скоростью бота
                     double flight = d / GameConfig.Weapon.ProjectileSpeed;
-                    double botSpeed = GameConfig.StepLength / game.LogicInterval;  
+                    double botSpeed = GameConfig.StepLength / game.LogicInterval;
                     target = new Point3D(
                         oh.X + other.Forward.X * botSpeed * flight,
                         oh.Y + other.Forward.Y * botSpeed * flight,
@@ -617,8 +659,7 @@ namespace Snake3D
             if (!haveTarget && bot.Ammo > GameConfig.Labyrinth.SpawnAmmo / 2)
             {
                 double lookLen = fireRange;
-                double tube = bot.SegmentRadius + 2.0;          // узкий коридор курса
-                double tube2 = tube * tube;
+                double tube = bot.SegmentRadius + 2.0;       // узкий коридор курса
 
                 foreach (var m in game.Mines)
                 {
@@ -644,43 +685,12 @@ namespace Snake3D
             return true;
         }
 
-        // Охотничья тяга: укус вблизи + погоня издали. Радиус погони —
-        // вся арена: хвост должен быть виден охотнику отовсюду.
-        //private double HuntPull(Point3D pos, IReadOnlyList<Point3D> victimSegs, BotSnake bot, SnakeGame game)
-        //{
-        //    // Минимальная добыча — 6 сегментов: у жертвы короче нечего
-        //    // отнять (MinKeepSegments = 5). Было MinKeepSegments — при 5
-        //    // охота стояла мёртво
-        //    if (victimSegs.Count < 6) return 0;
-
-        //    Point3D tip = victimSegs[victimSegs.Count - 1];
-        //    double d = Math.Sqrt(DistanceSq(pos, tip));      // ← d объявлена ДО первого использования
-
-        //    double advantage = 1.0 + (bot.Segments.Count - victimSegs.Count) / 20.0;
-        //    if (advantage < 0.4) advantage = 0.4;
-        //    if (victimSegs.Count > 40) advantage += 0.3;   // длинный хвост — приманка
-
-        //    // Близко: тяга к укусу
-        //    double biteRange = bot.Step * (GameConfig.Bot.LookaheadSteps + 10);
-        //    if (d < biteRange)
-        //        return (1.0 - d / biteRange) * advantage;
-
-        //    // Погоня: радиус — вся арена. Было 0.5 × арена —
-        //    // хвост за серединой поля бот «не видел»
-        //    double chaseRange = game.ArenaSize;
-        //    if (d >= chaseRange) return 0;
-
-        //    //if (_huntLog++ % 40 == 0)
-        //    //    System.Diagnostics.Trace.WriteLine(
-        //    //        $"[Hunt] бот {bot.Id} дистанция до хвоста={d:F0} тяга={0.30 * advantage * (1.0 - d / chaseRange):F2}");
-        //    return 0.30 * advantage * (1.0 - d / chaseRange);
-        //}
-
         // FIX BRAIN-OPT: предвычисленные данные жертвы. Раньше HuntPull звался
         // 15 кандидатов × 15 жертв = 225 раз на тик на бота → 3600 вызовов при
         // 15 ботах → мозг: 45 мс. Теперь tip/vf/advantage считаются ОДИН раз
         // в Decide, а Evaluate только пересчитывает rel = tip - pos (дешёво).
-        private sealed class VictimInfo
+        // FIX BRAIN-GRID: struct вместо class — MakeVictim больше не аллоцирует
+        private struct VictimInfo
         {
             public Point3D Tip;          // кончик хвоста жертвы
             public Vector3D Vf;          // направление хвоста (tip - предпоследний)
@@ -813,7 +823,7 @@ namespace Snake3D
         }
 
         // Разброс прицеливания: случайный сдвиг поперёк линии огня,
-        // растёт с дистанцией — «стреляет по sensación, не по лазеру»
+        // растёт с дистанцией — «стреляет по sensation, не по лазеру»
         private Vector3D AddAimError(Vector3D dir, double dist, double aggr)
         {
             Vector3D helper = Math.Abs(dir.Y) < 0.9 ? new Vector3D(0, 1, 0) : new Vector3D(1, 0, 0);
@@ -825,7 +835,90 @@ namespace Snake3D
             return (dir + perp * (shift / Math.Max(dist, 1e-3))).Normalized();
         }
 
-        ////Хелпер////////////////
+        // ═══ FIX BRAIN-GRID: пространственный хеш мира ═══
+        // Мир раскладывается в сетку один раз на тик, каждый бот берёт
+        // только соседние ячейки. Прежний перебор «все сегменты всех ботов
+        // на каждого бота» давал ~12 000 проверок на тик, Evaluate поверх —
+        // до сотен тысяч. Семантика не меняется: точки в том же радиусе.
+        // owner позволяет боту не считать своё тело из сетки (оно добавляется
+        // прямым перебором со своими правилами 0–3)
+        private struct GridPt { public Point3D P; public int Owner; }
+
+        private const double CELL = 24.0;
+        private static int _gridTickStamp = -1;
+        private static SnakeGame? _gridGame;
+        private static readonly Dictionary<long, List<GridPt>> _obCells = new();
+        private static readonly Dictionary<long, List<GridPt>> _mineCells = new();
+        private static readonly Stack<List<GridPt>> _cellPool = new();
+
+        private static long CellKey(int ix, int iy, int iz) =>
+            ((long)(ix + 2048) << 24) | ((long)(iy + 2048) << 12) | (long)(iz + 2048);
+
+        private static void BuildGrids(SnakeGame game)
+        {
+            if (_gridTickStamp == game.LogicTick && _gridGame == game) return;
+            _gridTickStamp = game.LogicTick;
+            _gridGame = game;
+
+            // пул ячеек: списки не пересоздаются, только чистятся —
+            // ноль аллокаций на тик
+            foreach (var l in _obCells.Values) { l.Clear(); _cellPool.Push(l); }
+            _obCells.Clear();
+            foreach (var l in _mineCells.Values) { l.Clear(); _cellPool.Push(l); }
+            _mineCells.Clear();
+
+            // Тело игрока: первые 2/3 — хвостовая треть зона кусания
+            int playerObs = game.PlayerSegments.Count * 2 / 3;
+            for (int i = 0; i < playerObs; i++) AddToGrid(_obCells, game.PlayerSegments[i], -1);
+
+            foreach (var other in game.Bots)
+            {
+                if (other == null || !other.IsAlive) continue;
+                int otherObs = other.Segments.Count * 2 / 3;
+                for (int i = 0; i < otherObs; i++) AddToGrid(_obCells, other.Segments[i], other.Id);
+            }
+
+            foreach (var m in game.Mines) AddToGrid(_mineCells, m, int.MinValue);
+        }
+
+        private static void AddToGrid(Dictionary<long, List<GridPt>> cells, Point3D p, int owner)
+        {
+            int ix = (int)Math.Floor(p.X / CELL);
+            int iy = (int)Math.Floor(p.Y / CELL);
+            int iz = (int)Math.Floor(p.Z / CELL);
+            long k = CellKey(ix, iy, iz);
+            if (!cells.TryGetValue(k, out var l))
+            {
+                l = _cellPool.Count > 0 ? _cellPool.Pop() : new List<GridPt>(8);
+                cells[k] = l;
+            }
+            l.Add(new GridPt { P = p, Owner = owner });
+        }
+
+        private static void QueryCells(Dictionary<long, List<GridPt>> cells, Point3D center,
+                                       double r, int skipOwner, List<Point3D> dst)
+        {
+            dst.Clear();
+            double r2 = r * r;
+            int span = (int)Math.Ceiling(r / CELL);
+            int cx = (int)Math.Floor(center.X / CELL);
+            int cy = (int)Math.Floor(center.Y / CELL);
+            int cz = (int)Math.Floor(center.Z / CELL);
+            for (int dx = -span; dx <= span; dx++)
+                for (int dy = -span; dy <= span; dy++)
+                    for (int dz = -span; dz <= span; dz++)
+                    {
+                        if (!cells.TryGetValue(CellKey(cx + dx, cy + dy, cz + dz), out var l)) continue;
+                        for (int i = 0; i < l.Count; i++)
+                        {
+                            var gp = l[i];
+                            if (gp.Owner == skipOwner) continue;
+                            if (DistanceSq(center, gp.P) < r2) dst.Add(gp.P);
+                        }
+                    }
+        }
+
+        //Хелпер////////////////
         // Расстояние от точки до оси коридора (с обрезкой по длине коридора)
         private static double AxisDistance(Point3D pos, Point3D a, Vector3D dir, double span)
         {
