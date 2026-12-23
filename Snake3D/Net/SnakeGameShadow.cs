@@ -91,6 +91,13 @@ namespace Snake3D.Net
         private long _lastRenderNow;
         private bool _clockSync;
 
+        // FIX CLOCK-2: якорная модель времени. hostTime больше не считается как
+        // tick * period — иначе изменение периода пересчитывает ВСЮ историю
+        // задним числом (2700 тиков × 0.1 с = прыжок на 4.5 минуты). Теперь
+        // время = якорь + тики с якоря × текущий период; прошлое не трогается
+        private int _anchorTick;
+        private double _anchorMs;
+
         // FIX v6: реальный интервал прихода снапшотов (EMA) и счётчики перфа.
         // FIX CLOCK: EMA интервала доставки осталась только как диагностика —
         // в расчёте альфы больше не участвует
@@ -152,22 +159,27 @@ namespace Snake3D.Net
 
             // FIX CLOCK: игровое время тика. tick * период — уже есть (_curSnapTimeMs),
             // так что можно обойтись без новых байтов в пакете
-            double hostTime = tick * _tickPeriodMs;
+            if (!_clockInit) { _anchorTick = tick; _anchorMs = 0.0; }
+            double hostTime = _anchorMs + (tick - _anchorTick) * _tickPeriodMs;
+            _anchorTick = tick; _anchorMs = hostTime;
             _tickMsPrev = _clockInit ? _tickMsCur : hostTime - _tickPeriodMs;
             _tickMsCur = hostTime;
 
-            // FIX CLOCK: привязка игровых часов гостя. Первый снапшот или
-            // обрыв >12 тиков — жёсткая привязка (телепорт часов); в норме —
-            // мягкая подгонка на 8% за тик, чтобы не дёргать картинку
+            // FIX JITTER: рендер отстаёт от новейшего тика на 0.9 периода — буфер,
+            // поглощающий дрожь доставки. Прежняя подгонка к hostTime съедала
+            // отставание до нуля, и каждый зазор > периода морозил картинку на alpha=1
             if (!_clockSync || dTicks > 12)
             {
-                _hostMs = hostTime; _clockSync = true;   // привязка после обрыва
+                _hostMs = hostTime - _tickPeriodMs * 0.9;
+                _clockSync = true;
             }
             else
             {
-                double err = hostTime - _hostMs;
-                if (Math.Abs(err) > _tickPeriodMs * 2.0) _hostMs = hostTime;  // скачок
-                else _hostMs += err * 0.08;                                  // мягкая подгонка
+                double err = (hostTime - _tickPeriodMs * 0.9) - _hostMs;
+                if (Math.Abs(err) > _tickPeriodMs * 2.0)
+                    _hostMs = hostTime - _tickPeriodMs * 0.9;      // грубый рассинхрон — перескок
+                else
+                    _hostMs += err * 0.08;                          // мягкая подтяжка
             }
 
             // FIX LOSS: телепорт только при настоящем обрыве (>12 тиков).
@@ -323,8 +335,8 @@ namespace Snake3D.Net
                 MyScore = me.Score; MyHealth = me.Health;
                 MyShield = me.Shield; MyBoost = me.Boost; MyAmmo = me.Ammo;
 
-                System.Diagnostics.Trace.WriteLine(
-                   $"[GROW] тик={tick} мой бот: длина={me.Cur.Count} отрисовано={me.Rendered} очков={me.Score}");
+                //System.Diagnostics.Trace.WriteLine(
+                //   $"[GROW] тик={tick} мой бот: длина={me.Cur.Count} отрисовано={me.Rendered} очков={me.Score}");
             }
 
             // ── еда и объекты: статичные списки, ставим сразу ──
@@ -424,7 +436,7 @@ namespace Snake3D.Net
             }
             MyUnderAttack = underAttack;
 
-            _curSnapTimeMs = tick * _tickPeriodMs;
+            _curSnapTimeMs = hostTime;
             _lastTick = tick;   // FIX v11: забытый апдейт — без него dTicks растёт бесконечно
             _clockInit = true;
 
@@ -457,7 +469,7 @@ namespace Snake3D.Net
         {
             byte mode = r.GetByte();
 
-            System.Diagnostics.Trace.WriteLine($"[Cryst] mode={mode}, count={_crystalOrder.Count}");
+            //System.Diagnostics.Trace.WriteLine($"[Cryst] mode={mode}, count={_crystalOrder.Count}");
 
             if (mode == 0) return;
 
@@ -556,12 +568,13 @@ namespace Snake3D.Net
 
             double span = Math.Max(1.0, _tickMsCur - _tickMsPrev);
             double alpha = (_hostMs - _tickMsPrev) / span;
-            if (alpha > 1.0) alpha = 1.0;
+            // FIX JITTER: до полпериода за новейшим снапшотом — линейная экстраполяция.
+            // Lerp с alpha>1 продолжает движение по последней скорости — ровно то,
+            // что хост делает между тиками, поэтому на прямых участках ошибка нулевая
+            if (alpha > 1.5) alpha = 1.5;
             if (alpha < 0.0) alpha = 0.0;
-            // Хост молчит (смерть, пауза, обрыв) — часы останавливаем на
-            // cur + период, чтобы _hostMs не разбегался с игровым временем.
-            // После возобновления потока мягкая подгонка в Apply догонит
-            if (_hostMs > _tickMsCur + _tickPeriodMs) _hostMs = _tickMsCur + _tickPeriodMs;
+            if (_hostMs > _tickMsCur + _tickPeriodMs * 0.5)
+                _hostMs = _tickMsCur + _tickPeriodMs * 0.5;   // страховой кап часов            
 
             // FIX v4: датчик — «применено/с» это главный маркер:
             // если применений меньше ~14, Apply недодаёт снапшотов — виноват путь

@@ -120,9 +120,9 @@ namespace Snake3D
         // рендер-цикле: рендер WPF останавливается при свёрнутом окне, и хост
         // замирал — гость фиксировал 13–17 с тишины, затем релей рвал комнату
         private DispatcherTimer? _logicTimer;
-        private long _lastLogicMs;
+        private long _lastLogicMs;        
         private double _redrawEma;
-        private double _lastRealPeriodMs = 66.7;
+        private double _lastRealPeriodMs = 0;
 
         public SnakeView(bool netGuest = false)
         {
@@ -346,6 +346,7 @@ namespace Snake3D
                 StatusText.Text = "Сеть: ждём снапшоты хоста…";
                 CompositionTarget.Rendering -= OnFrame;     // страховка от двойной подписки
                 CompositionTarget.Rendering += OnFrame;     // ← было " += ;"
+
                 return;
             }
 
@@ -558,9 +559,10 @@ namespace Snake3D
             // Теперь: таймер = LogicInterval → ровно 1 тик на вызов, снапшоты идут
             // стабильно каждые 65 мс, [Miss] пропущено тиков → 0.
             double li = _game?.LogicInterval ?? 0.05;
+            _lastRealPeriodMs = li * 1000.0;   // FIX CLOCK-3c: семя EMA — номинал игры, а не константа
             _logicTimer = new DispatcherTimer(DispatcherPriority.Send)
             {
-                Interval = TimeSpan.FromMilliseconds(li * 1000.0)
+                Interval = TimeSpan.FromMilliseconds(li * 500.0)
             };
             _logicTimer.Tick += LogicTick;
             _logicTimer.Start();
@@ -615,79 +617,31 @@ namespace Snake3D
         {
             if (_game == null) return;
 
-            // Реальный интервал между тиками, а не константа LogicInterval.
-            // DispatcherTimer привязан к 60 Hz сетке WPF и округляет 66.7 мс
-            // до 83.3 мс (5 кадров рендера). dt = 0.0833 (реальный),
-            // а не 0.0667 — иначе game-time идёт 80% от real-time.
+            // FIX MENU-TICK: под модальным меню смерти DispatcherTimer продолжает
+            // тикать — логика бежит и дорожает, TriggerGameOver срабатывает
+            // повторно уже из-под диалога. Мир заморожен — тик не нужен,
+            // но отметку времени обновляем, чтобы пауза не уехала в EMA
+            if (_game.IsGameOver || _finished)
+            {
+                _lastLogicMs = Environment.TickCount64;
+                return;
+            }
+
             long now = Environment.TickCount64;
-            double dt = _lastLogicMs == 0 ? _game.LogicInterval : (now - _lastLogicMs) / 1000.0;
-            if (_lastLogicMs != 0) _lastRealPeriodMs = dt * 1000.0;
+            double dtMs = _lastLogicMs == 0 ? _game.LogicInterval * 1000.0 : now - _lastLogicMs;
             _lastLogicMs = now;
+            double dt = dtMs / 1000.0;
             if (dt > 0.25) dt = 0.25;
             if (dt < 0.001) dt = 0.001;
 
             _game.FrameLogic(dt);
 
-            //// ── NET ── рассылка состояния — ровно один снапшот на логический тик
-            //// FIX: снапшот уходит только когда Update() его пометил, метится номером
-            //// того самого тика: содержимое и метка совпадают всегда
-            //if (NetSession.Role != NetRole.Host || NetSession.Client == null || !_game.SnapshotReady)
-            //    return;
-
-            //_game.SnapshotReady = false;
-            //_snapTick = _game.LogicTick;
-
-            //// FIX CRYSTAL-DELTA: обновляем реестр кристаллов ДО сборки снапшота —
-            //// WriteCrystals читает реестр, а не Snap.Crystals
-            //NetSnapshot.SyncCrystals(_game.Crystals);
-
-            //// FIX SHIPCFG: конфиг кораблей рассылаем периодически — потеря разового
-            //// пакета больше не оставляет гостя без корабля до перезахода.
-            //// Раз в 15 тиков ≈ 1 с; пакет — десятки байт, шум на фоне снапшота
-            //// Раз в 5 секунд. При 12 Hz это 60 тиков. Гость получает то же самое
-            //// раз в секунду — это шум в канале и лишние пакеты в логе.
-            //if (_snapTick % 60 == 0 && _hostOptions != null)
-            //{
-            //    SendNetShipConfig();
-            //    SendNetOptions(_hostOptions);
-            //}
-
-            //// FIX NET-ONE: снапшот собирается в Snap и кодируется одним пакетом.
-            //// Если не влез в датаграмму — прежний чанк-фолбэк
-            //var snap = BuildSnap(_snapTick);
-            //var w = new LiteNetLib.Utils.NetDataWriter();
-            //NetSnapshot.Write(w, snap);
-            //byte[] bytes = w.CopyData();
-
-            //_lastSnapshotBytes = bytes;     // FIX FREEZE-2: последняя сборка — для keepalive
-            //_lastSnapTick = _snapTick;
-            //_lastSendMs = Environment.TickCount64;
-
-            //// FIX NET-BIG: снапшот — НЕ надёжный пакет (ReliableOrdered тормозит
-            //// очередь на ретрансмиссиях — это был рывок). Но Unreliable не дробит
-            //// пакеты больше ~1023 байт и бросает TooBigPacketException. Отсюда:
-            //// короткий снапшот уходит одним пакетом, длинный — чанками
-            //try
-            //{
-            //    if (bytes.Length <= NetSnapshot.MaxDatagram)
-            //    {
-            //        BroadcastBytes(bytes);
-            //        BroadcastBytes(bytes);
-            //    }
-            //    else
-            //        foreach (var chunk in _snapAssembler.Split(_snapTick, bytes))
-            //        {
-            //            BroadcastBytes(chunk);
-            //            BroadcastBytes(chunk);
-            //        }
-            //}
-            //catch (Exception ex)
-            //{
-            //    System.Diagnostics.Trace.WriteLine($"[Net→] send failed: {ex.GetType().Name}: {ex.Message}");
-            //}
-
-            //System.Diagnostics.Trace.WriteLine($"[Net→] снапшот {_snapTick}, байт={bytes.Length}" +
-            //    (bytes.Length > NetSnapshot.MaxDatagram ? " → чанки" : ""));            
+            // FIX CLOCK-5: период тика = номинал, всегда. FrameLogic — аккумуляторная:
+            // тики отстоят друг от друга ровно на LogicInterval в игровом времени.
+            // Мерять зазоры между вызовами таймера бессмысленно и вредно: при
+            // интервале в полтакта (32,5 мс, округляется до сетки 46,9) измерение
+            // давало 46,9 вместо 66,7 — отсюда телепорты часов и провалы альфы
+            _lastRealPeriodMs = _game.LogicInterval * 1000.0;
         }
 
         private static void BroadcastBytes(byte[] data)
@@ -930,6 +884,9 @@ namespace Snake3D
                     }
                     else if (_game.IsGameOver || _finished)
                     {
+                        _lastSnapshotBytes = null;
+                        _lastSnapTick = 0;
+
                         _finished = false;
                         _runSaved = false;
 
@@ -1713,8 +1670,12 @@ namespace Snake3D
             // уже есть — если Apply не успел, следующий снапшот заменит данные.
             Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
             {
+                var swApply = System.Diagnostics.Stopwatch.StartNew();
                 try { _shadow?.Apply(copyBytes, copyArrival); }
                 catch (Exception ex) { System.Diagnostics.Trace.WriteLine("[Shadow] Apply: " + ex); }
+                swApply.Stop();
+                if (swApply.ElapsedMilliseconds > 10)
+                    System.Diagnostics.Trace.WriteLine($"[Apply] {swApply.ElapsedMilliseconds} мс");
                 _applyPending = false;
             }));
         }

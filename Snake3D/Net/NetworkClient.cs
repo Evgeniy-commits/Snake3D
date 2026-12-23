@@ -318,24 +318,24 @@ namespace Snake3D.Net
                     }
                     break;
 
-                case SnapshotChunker.Tag:   // 0x20: чанк длинного снапшота
-                    if (NetSession.Role == NetRole.Guest)
-                    {
-                        var full = _assembler.Feed(r);
-                        if (full != null)
-                        {
-                            // FIX: Split резал CopyData() вместе с тегом SNAPSHOT, поэтому
-                            // собранный буфер начинается с тега. Быстрый путь отдаёт Apply
-                            // данные ПОСЛЕ тега (OnPacket его уже съел). Приводим чанковый
-                            // путь к тому же виду
-                            var rr = new NetDataReader(full);
-                            if (rr.GetByte() == NetTags.SNAPSHOT)
-                                SnapshotReceived?.Invoke(rr);
-                            else
-                                SnapshotReceived?.Invoke(new NetDataReader(full));   // тег не в начале — как есть
-                        }
-                    }
-                    break;
+                //case SnapshotChunker.Tag:   // 0x20: чанк длинного снапшота
+                //    if (NetSession.Role == NetRole.Guest)
+                //    {
+                //        var full = _assembler.Feed(r);
+                //        if (full != null)
+                //        {
+                //            // FIX: Split резал CopyData() вместе с тегом SNAPSHOT, поэтому
+                //            // собранный буфер начинается с тега. Быстрый путь отдаёт Apply
+                //            // данные ПОСЛЕ тега (OnPacket его уже съел). Приводим чанковый
+                //            // путь к тому же виду
+                //            var rr = new NetDataReader(full);
+                //            if (rr.GetByte() == NetTags.SNAPSHOT)
+                //                SnapshotReceived?.Invoke(rr);
+                //            else
+                //                SnapshotReceived?.Invoke(new NetDataReader(full));   // тег не в начале — как есть
+                //        }
+                //    }
+                //    break;
 
                 case NetTags.SNAPSHOT:
                     // FIX NET-ONE-RECV: быстрый путь снапшота — одна датаграмма.

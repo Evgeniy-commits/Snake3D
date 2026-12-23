@@ -14,7 +14,7 @@ namespace Snake3D.Net
     // срабатывает прежний чанк-фолбэк, он сохранён.
     public static class NetSnapshot
     {
-        public const int MaxDatagram = 1000;   // порог: выше — чанк-фолбэк
+        public const int MaxDatagram = 1016;   // порог: выше — чанк-фолбэк
 
         // FIX NET-SIZE: точка 12 байт → 6. Шкала 10 = точность 0,1 юнита.
         // ВАЖНО: диапазон short — ±3276,7 юнита. Обе стороны меняются синхронно
@@ -56,6 +56,13 @@ namespace Snake3D.Net
         static readonly List<(double X, double Y, double Z)> _crystalGone = new();
         static int _crystalNextId;
         static int _ticksSinceCrystalFull;
+
+        // FIX CRYSTAL-RESEND: повтор последней дельты 3 тика — переживаем потерю
+        // одного пакета. Дельта идемпотентна у гостя (повторное удаление/добавление
+        // того же id безопасно), поэтому слепой повтор корректен
+        static readonly List<int> _lastRem = new();
+        static readonly List<(int Id, double X, double Y, double Z)> _lastAdd = new();
+        static int _crystalResendLeft;
 
         // FIX CRYSTAL-JITTER: ключ позиции квантуется до той же шкалы,
         // что и сетевая точка (PutP, 0,1 юнита) — FP-джиттер ниже 0,05
@@ -302,19 +309,44 @@ namespace Snake3D.Net
             }
             else
             {
-                w.Put((byte)2);
-                w.Put(remN);
-                foreach (var kv in _crystalSent)
-                    if (!_crystalCur.ContainsKey(kv.Key)) w.Put(kv.Key);
-                w.Put(addN);
-                foreach (var kv in _crystalCur)
-                    if (!_crystalSent.TryGetValue(kv.Key, out var p) ||
-                        p.X != kv.Value.X || p.Y != kv.Value.Y || p.Z != kv.Value.Z)
-                    { w.Put(kv.Key); PutP(w, kv.Value.X, kv.Value.Y, kv.Value.Z); }
+                bool resend = _crystalResendLeft > 0 && remN == 0 && addN == 0;
+                List<int> rem;
+                List<(int Id, double X, double Y, double Z)> add;
 
-                foreach (var id in _crystalSent.Keys)
-                    if (!_crystalCur.ContainsKey(id)) _crystalSent.Remove(id);
-                foreach (var kv in _crystalCur) _crystalSent[kv.Key] = kv.Value;
+                if (resend)
+                {
+                    rem = _lastRem;
+                    add = _lastAdd;
+                }
+                else
+                {
+                    // FIX CRYSTAL-REMOVE: сбор удаляемых id до изменения словаря —
+                    // никакого Remove внутри foreach по этому же словарю
+                    rem = new List<int>();
+                    add = new List<(int Id, double X, double Y, double Z)>();
+                    foreach (var kv in _crystalSent)
+                        if (!_crystalCur.ContainsKey(kv.Key)) rem.Add(kv.Key);
+                    foreach (var kv in _crystalCur)
+                        if (!_crystalSent.TryGetValue(kv.Key, out var p) ||
+                            p.X != kv.Value.X || p.Y != kv.Value.Y || p.Z != kv.Value.Z)
+                            add.Add((kv.Key, kv.Value.X, kv.Value.Y, kv.Value.Z));
+                }
+
+                w.Put((byte)2);
+                w.Put(rem.Count);
+                foreach (var id in rem) w.Put(id);
+                w.Put(add.Count);
+                foreach (var a in add) { w.Put(a.Id); PutP(w, a.X, a.Y, a.Z); }
+
+                if (!resend)
+                {
+                    // замена реестра целиком вместо поэлементного Remove
+                    _crystalSent = new Dictionary<int, (double X, double Y, double Z)>(_crystalCur);
+                    _lastRem.Clear(); _lastRem.AddRange(rem);
+                    _lastAdd.Clear(); _lastAdd.AddRange(add);
+                    _crystalResendLeft = 3;
+                }
+                else _crystalResendLeft--;
             }
             _ticksSinceCrystalFull++;
         }

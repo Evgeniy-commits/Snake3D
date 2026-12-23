@@ -4,32 +4,32 @@ using LiteNetLib.Utils;
 
 namespace Snake3D.Net
 {
-    // FIX NET-BIG: снапшот растёт с ростом змей и превысил потолок LiteNetLib
-    // (~1023 байта для Unreliable). Нарезаем на чанки:
-    // [byte tag][uint tick][ushort total][ushort index][payload<=900]
-    public static class SnapshotChunker
-    {
-        public const byte Tag = 0x20;          // не пересекается с тегами протокола (макс. SHIPCFG = 21)
-        private const int MaxPayload = 993;    // запас от потолка 1023
+    //// FIX NET-BIG: снапшот растёт с ростом змей и превысил потолок LiteNetLib
+    //// (~1023 байта для Unreliable). Нарезаем на чанки:
+    //// [byte tag][uint tick][ushort total][ushort index][payload<=900]
+    //public static class SnapshotChunker
+    //{
+    //    public const byte Tag = 0x20;          // не пересекается с тегами протокола (макс. SHIPCFG = 21)
+    //    private const int MaxPayload = 993;    // запас от потолка 1023
 
-        public static List<byte[]> Split(int tick, byte[] snapshot)
-        {
-            int total = (snapshot.Length + MaxPayload - 1) / MaxPayload;
-            var parts = new List<byte[]>(total);
-            for (int i = 0; i < total; i++)
-            {
-                int len = Math.Min(MaxPayload, snapshot.Length - i * MaxPayload);
-                var w = new NetDataWriter();
-                w.Put(Tag);
-                w.Put((uint)tick);
-                w.Put((ushort)total);
-                w.Put((ushort)i);
-                w.Put(snapshot, i * MaxPayload, len);
-                parts.Add(w.CopyData());
-            }
-            return parts;
-        }
-    }
+    //    public static List<byte[]> Split(int tick, byte[] snapshot)
+    //    {
+    //        int total = (snapshot.Length + MaxPayload - 1) / MaxPayload;
+    //        var parts = new List<byte[]>(total);
+    //        for (int i = 0; i < total; i++)
+    //        {
+    //            int len = Math.Min(MaxPayload, snapshot.Length - i * MaxPayload);
+    //            var w = new NetDataWriter();
+    //            w.Put(Tag);
+    //            w.Put((uint)tick);
+    //            w.Put((ushort)total);
+    //            w.Put((ushort)i);
+    //            w.Put(snapshot, i * MaxPayload, len);
+    //            parts.Add(w.CopyData());
+    //        }
+    //        return parts;
+    //    }
+    //}
 
     // FIX NET-BIG: чанковая доставка снапшотов, когда тик не влез в одну
     // датаграмму. Хост: Split → пакеты. Гость: Feed → сборка.
